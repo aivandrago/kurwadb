@@ -91,7 +91,7 @@ without the lock and without writing anything, so a running agent's store can be
 
 ```mermaid
 flowchart LR
-  clients["psql, mysql, mongosh, sqlcmd,<br/>redis-cli, 9P, HTTP, JS/Go clients"] --> fe["frontends<br/>PG, MySQL, Mongo, TDS, RESP, 9P, HTTP"]
+  clients["redis-cli, 9P, HTTP,<br/>JS/Go clients"] --> fe["frontends<br/>RESP, 9P, HTTP"]
   fe --> coord["coordinator<br/>Lamport stamp, quorum r/w"]
   coord --> ring["consistent-hash ring<br/>n = 3"]
   ring --> r1["replica"] & r2["replica"] & r3["replica"]

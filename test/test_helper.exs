@@ -10,7 +10,4 @@ Application.get_env(:kurwadb, :data_dir)
 # The cluster tests boot real nodes, which takes seconds each. They are opt-in:
 #
 #     mix test --include cluster
-# The psql, mysql, mongosh and sqlcmd tests need those clients installed:
-#
-#     mix test --include psql --include mysql --include mongo --include mssql
-ExUnit.start(exclude: [:cluster, :psql, :mysql, :mongo, :mssql])
+ExUnit.start(exclude: [:cluster])

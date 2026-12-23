@@ -13,7 +13,7 @@ x-node: &node
   image: kurwadb:latest
   restart: unless-stopped
   environment: &env
-    # The password for every protocol (any user name).
+    # The password for HTTP and the Redis protocol.
     KURWA_AUTH_TOKEN: ${KURWA_AUTH_TOKEN:?set KURWA_AUTH_TOKEN in .env}
     # Erlang distribution between the nodes: the same cookie on all three.
     RELEASE_COOKIE: ${KURWA_COOKIE:?set KURWA_COOKIE in .env}
@@ -21,15 +21,12 @@ x-node: &node
     KURWA_N: "3"
     KURWA_R: "2"
     KURWA_W: "2"
-    # debug logs every query the SQL frontends receive
     KURWA_LOG_LEVEL: ${KURWA_LOG_LEVEL:-notice}
     # The address clients use, for the dashboard to show.
     KURWA_PUBLIC_HOST: ${KURWA_PUBLIC_HOST:-}
     # 1 puts the password in the dashboard's connection help, for anyone who
     # can open the page.
     KURWA_DASHBOARD_SHOW_PASSWORD: ${KURWA_DASHBOARD_SHOW_PASSWORD:-0}
-  volumes:
-    - ./procedures:/procedures:ro
 
 services:
   kurwadb:
@@ -42,17 +39,12 @@ services:
     hostname: kurwadb
     environment:
       <<: *env
-      KURWA_PUBLIC_PORTS: mssql=${KURWA_HOST_MSSQL:-1433},pg=${KURWA_HOST_PG:-25432},mysql=${KURWA_HOST_MYSQL:-23306},resp=${KURWA_HOST_RESP:-26379},mongo=${KURWA_HOST_MONGO:-27117},http=${KURWA_HOST_HTTP:-24040}
+      KURWA_PUBLIC_PORTS: resp=${KURWA_HOST_RESP:-26379},http=${KURWA_HOST_HTTP:-24040}
     ports:
-      - "${KURWA_HOST_MSSQL:-1433}:1433"
-      - "${KURWA_HOST_PG:-25432}:5432"
-      - "${KURWA_HOST_MYSQL:-23306}:3306"
       - "${KURWA_HOST_RESP:-26379}:6379"
-      - "${KURWA_HOST_MONGO:-27117}:27017"
       - "${KURWA_HOST_HTTP:-24040}:4040"
     volumes:
       - kurwadb-data:/data
-      - ./procedures:/procedures:ro
 
   kurwadb2:
     <<: *node
@@ -61,11 +53,10 @@ services:
     depends_on: [kurwadb]
     environment:
       <<: *env
-      KURWA_PUBLIC_PORTS: mssql=21434,pg=25433,mysql=23307,resp=26380,mongo=27118,http=24041
-    ports: ["21434:1433", "25433:5432", "23307:3306", "26380:6379", "27118:27017", "24041:4040"]
+      KURWA_PUBLIC_PORTS: resp=26380,http=24041
+    ports: ["26380:6379", "24041:4040"]
     volumes:
       - kurwadb2-data:/data
-      - ./procedures:/procedures:ro
 
   kurwadb3:
     <<: *node
@@ -74,11 +65,10 @@ services:
     depends_on: [kurwadb]
     environment:
       <<: *env
-      KURWA_PUBLIC_PORTS: mssql=21435,pg=25434,mysql=23308,resp=26381,mongo=27119,http=24042
-    ports: ["21435:1433", "25434:5432", "23308:3306", "26381:6379", "27119:27017", "24042:4040"]
+      KURWA_PUBLIC_PORTS: resp=26381,http=24042
+    ports: ["26381:6379", "24042:4040"]
     volumes:
       - kurwadb3-data:/data
-      - ./procedures:/procedures:ro
 
   # Steady traffic for the dashboard: adds and reads over HTTP, spread over
   # the three nodes. Only with --profile demo.

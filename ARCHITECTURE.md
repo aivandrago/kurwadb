@@ -7,11 +7,10 @@ deliberately still missing.
 ## Shape
 
 ```
-  clients     HTTP   9P2000  PostgreSQL  MySQL   SQL Server   Redis   MongoDB
-                |      |         |         |         |          |        |
-  frontends  Gateway NineP   Kurwa.Pg Kurwa.Mysql Kurwa.Mssql Kurwa.Resp Kurwa.Mongo
-                \      |          \        |        /          /        /
-                 \     |            Kurwa.Sql (pg, mysql, tsql)/        /
+  clients        HTTP      9P2000      Redis
+                   |         |           |
+  frontends     Gateway    NineP     Kurwa.Resp
+                     \       |         /
   api                  Kurwa / Kurwa.Namespace          keys and named sets
                                  |
   read path          Kurwa.Extractor                    cache + single-flight
@@ -27,8 +26,8 @@ deliberately still missing.
 
 Nothing above `Coordinator` knows about replication, and nothing below it knows
 about protocols. That is what makes a new frontend cheap - 9P was added without
-touching the core, and so were PostgreSQL, Redis, MySQL, MongoDB and SQL Server
-- and what let a disk engine be swapped in without touching the cluster.
+touching the core, and so was Redis (PostgreSQL, MySQL, MongoDB and SQL Server
+frontends were too, and were removed again once nothing used them) - and what let a disk engine be swapped in without touching the cluster.
 
 ## The data model
 
@@ -424,241 +423,6 @@ until its TTL. So the cache turns a linearizable-per-key read into a
 bounded-staleness read, and the bound is the TTL. A test pins that behaviour down
 rather than leaving it implied.
 
-## The PostgreSQL frontend
-
-`psql` and the PostgreSQL drivers connect to kurwadb as they would to
-PostgreSQL. A set is a table with one column, `key text`; the default set is the
-table `kurwa`. What a table can be asked is what the store can answer without a
-scan - insert keys, select them by key, by `IN` list or by `= ANY(array)` (how
-drivers pass a list as one parameter), count them by key, delete them by key - and `kurwa_*` functions cover what a table cannot say: TTLs, the
-cluster-wide count, forgetting a set.
-
-It is three layers, so that another SQL wire protocol only replaces the first:
-
-* `Kurwa.Pg.Server` and `Kurwa.Pg.Proto` - protocol 3.0, the simple query
-  protocol psql uses and the extended one (Parse, Bind, Describe, Execute,
-  Sync) drivers use for parameters and prepared statements, text and binary
-  formats, paging with `max_rows`.
-* `Kurwa.Sql.Lexer`, `Parser`, `Exec` - the statements, dialect-neutral.
-  `Exec.describe/1` types parameters by where they sit (a key is `text`, a ttl
-  `int8`), because Describe has to answer before anything runs.
-* `Kurwa.Pg.Catalog` - enough of `pg_catalog` for `\dt` and `\d` to list and
-  describe sets from the registry. Any other catalog query gets no rows with the
-  columns it asked for, by name, so a tool probing for something kurwadb lacks
-  carries on instead of meeting an error it did not expect.
-
-The mismatches, and what was chosen for each:
-
-* **Transactions.** There are none, and a frontend that pretends otherwise
-  misleads. But psycopg in its default mode sends `BEGIN` before the first
-  statement by itself, and pgjdbc does the same with autocommit off - refusing
-  `BEGIN` would refuse those drivers outright. So `BEGIN`, `COMMIT` and
-  `SAVEPOINT` are accepted, the transaction status in ReadyForQuery moves the
-  way PostgreSQL's does (`T`, and `E` after an error, until the block ends),
-  and `ROLLBACK` answers with a warning that every statement already took
-  effect. A client that relies on rollback is still wrong; it is at least told.
-* **Counts.** `DELETE` reports how many of the keys were members when it
-  looked, because "DELETE 1 or DELETE 0" is how an application consumes a
-  one-time token. The look and the delete are two operations, not one: two
-  clients consuming the same key at the same moment can both see 1.
-* **Scans.** `SELECT` without `WHERE key`, a `DELETE` without one, and a
-  `count(*)` of a whole set are refused with `0A000` and the reason. So are
-  `UPDATE` (a key has nothing to update) and `DROP TABLE` (it would have to find
-  the keys to delete them).
-* **Auth.** With `auth_token` set, the password is the token, for any user
-  name - kurwadb has one secret, not roles. The method is SCRAM-SHA-256, which
-  PostgreSQL has defaulted to since 14 (`Kurwa.Pg.Auth`): the server keeps a
-  verifier derived once from the token, not the token, and the client proves it
-  knows the password without sending it. md5 and cleartext remain for clients
-  that predate SCRAM.
-* **TLS.** With `pg_tls` set, SSLRequest is answered `S` and the connection
-  upgrades in place. ThousandIsland owns the socket it accepted for the life of
-  the connection, so after the handshake this process serves the connection
-  itself, over `:ssl`, with the same protocol code. Over TLS, SCRAM-SHA-256-PLUS
-  is offered first, binding the proof to a hash of the certificate
-  (`tls-server-end-point`), which is what libpq chooses on its own and what
-  `channel_binding=require` demands. Without `pg_tls`, SSLRequest is answered
-  `N` and `sslmode=prefer` carries on in the clear. PostgreSQL 17's direct TLS
-  (`sslnegotiation=direct`, a TLS ClientHello with no SSLRequest first) is not
-  supported: by the time the handler sees the hello, the bytes are read, and
-  the handshake would need them back.
-
-One measured detail. The server collects its replies and writes them once the
-input it has been handed is handled, instead of a write per message - a
-prepared statement's Bind, Execute and Sync then cost one syscall rather than
-three. Under pgbench that was the difference between 70 000 and 136 000
-transactions a second.
-
-## The MySQL frontend
-
-`Kurwa.Mysql` speaks the MySQL 8 client/server protocol over the same
-`Kurwa.Sql` the PostgreSQL frontend uses - which is why the SQL layer was
-dialect-neutral from the start. The `:mysql` dialect differs in the lexer only:
-backticks quote identifiers, `"x"` is a string, `?` numbers parameters in
-order, `#` starts a comment. The parser learned the MySQL spellings of things
-it already did: `INSERT IGNORE` is `ON CONFLICT DO NOTHING` and goes through
-`add_new`; `REPLACE` is an insert, since a key has nothing to replace;
-`ON DUPLICATE KEY UPDATE` is refused for the same reason `DO UPDATE` is.
-
-What is MySQL's own:
-
-* **The conversation.** The v10 handshake, `COM_QUERY` with text result sets
-  and multiple statements, `COM_STMT_PREPARE` / `EXECUTE` with binary ones,
-  `CLIENT_DEPRECATE_EOF` when the client asks. Types map to `VARCHAR`,
-  `TINYINT(1)` for answers - MySQL's boolean - and `BIGINT`.
-* **What clients ask unprompted.** The mysql client opens with
-  `SELECT @@version_comment LIMIT 1`; connectors read `@@` system variables,
-  send `SET NAMES`, `SET autocommit`, `SHOW VARIABLES LIKE`, `SHOW WARNINGS`.
-  These are answered from a fixed table, and `SHOW TABLES` / `DESCRIBE` from
-  the set registry.
-* **Column names.** MySQL names an unaliased column by the text that produced
-  it - `SELECT DATABASE()` has a column called `DATABASE()` - and dictionary
-  cursors key rows by that. So the MySQL frontend splits a query into
-  statements on the raw text, keeps each statement's source, and names columns
-  from it.
-* **Auth.** `caching_sha2_password` by default, `mysql_native_password` when
-  a client insists (it is asked again with AuthSwitchRequest, as MySQL does).
-  caching_sha2's fast path needs the server to compute the expected scramble,
-  which it always can, so the full exchange that wants TLS or RSA never runs.
-  TLS itself is not offered on this port.
-* **Errors** carry the MySQL code and SQLSTATE a client expects for the same
-  failure - a scan is 1235 (`ER_NOT_SUPPORTED_YET`), a syntax error 1064 - and
-  the ROLLBACK warning appears in `SHOW WARNINGS`.
-
-## The SQL Server frontend
-
-`Kurwa.Mssql` speaks TDS 7.4 - SQL Server 2012 to 2022 - and TDS 8, over the
-same `Kurwa.Sql` as PostgreSQL and MySQL in a third dialect, `:tsql`:
-`[brackets]` and `"quotes"` for identifiers, `N'unicode'`, `@named`
-parameters, `@@variables`, `TOP n`, `OUTPUT inserted.[key]` / `deleted.[key]`
-as RETURNING, `dbo` and `kurwadb.dbo.` as the schema every set is in, and
-statements that run together without semicolons - a batch also splits before
-a statement keyword at the top level. T-SQL's idempotent insert,
-`IF NOT EXISTS (SELECT ... WHERE [key] = x) INSERT INTO t VALUES (x)`, is
-recognised as a whole, checked to guard the same key it inserts, and becomes
-`ON CONFLICT DO NOTHING` - `add_new`, one winner. `IF EXISTS (...) DELETE` is a
-DELETE.
-
-* **Encryption** is most of the work. Drivers encrypt by default, and TDS 7
-  negotiates TLS inside its own framing: the handshake rides in PRELOGIN
-  packets, and only then do TLS records go bare. `Kurwa.Mssql.Transport` is the
-  `gen_tcp`-shaped process `:ssl` is given (`cb_info`): it wraps outgoing
-  handshake bytes in PRELOGIN packets until told to stop, and tells incoming
-  ones apart by their first byte (0x12 is TDS, 0x14-0x17 a TLS record). Three
-  modes follow from the client's choice. Encryption on: TLS for the whole
-  connection. Encryption off, but supported: only LOGIN7 is encrypted, and the
-  transport then hands the TCP socket back, passive, after closing TLS without
-  its close alert reaching the client. Not supported: plain TCP throughout.
-  TDS 8 ("strict") sends a TLS ClientHello before any TDS, ALPN `tds/8.0`, and
-  the same transport serves it unwrapped - its buffer already holds the bytes
-  ThousandIsland read, which is what direct TLS needs.
-* **The certificate.** With `mssql_tls` unset, a self-signed one is made at
-  start, as SQL Server itself does; clients then pass
-  `TrustServerCertificate=yes`. It is built field by field: Erlang's test
-  helper omits the NULL parameters of the RSA key identifier, which Go's x509
-  - so sqlcmd and go-mssqldb - refuses, and macOS refuses a TLS certificate
-  without SAN, key usage and server-auth extended usage, or valid longer than
-  825 days. Strict encryption validates the certificate whatever the client's
-  trust setting, so it needs a configured one the client trusts.
-* **Login.** LOGIN7's password is obfuscated, not encrypted - which is why it
-  always travels inside TLS - and is checked against `auth_token`, for any
-  login name. Integrated (Windows) authentication is refused by name (18452),
-  a wrong password is 18456, another database 4060.
-* **Parameters** come as RPCs, not text: `sp_executesql` with the statement,
-  a declaration string and named typed values; `sp_prepare` / `sp_execute` /
-  `sp_prepexec` / `sp_unprepare` with an integer handle returned as an OUTPUT
-  parameter. Values are decoded by TDS type - integers, bit, float, GUID,
-  decimal, (n)varchar including `(max)` sent as PLP chunks, varbinary - and the
-  statement reads them as `@name`.
-* **Transactions**: `BEGIN TRAN` and ODBC's transaction-manager requests get
-  the ENVCHANGE descriptors drivers track and `@@TRANCOUNT` follows them;
-  `ROLLBACK` adds an informational message that nothing was rolled back.
-* **Errors** carry SQL Server's numbers - 102 for syntax, 207 for a column, 137
-  for an undeclared variable - and 50000 for kurwadb's own refusals.
-
-## Stored procedures
-
-A procedure's definition is a value, and kurwadb stores keys. `CREATE
-PROCEDURE` over the wire would need a replicated catalog that keeps values -
-the first thing in this store that would - so procedures are `.sql` files
-deployed with each node instead, in `procedures_dir`, read at start
-(`Kurwa.Procedures`). Deployment keeps nodes alike; `/info` carries a hash of
-the definitions each node loaded, so a node with different files is visible
-rather than silently different. A file that does not parse stops the node:
-procedures are configuration, and a broken one should be loud. `reload/0`
-re-reads at run time and keeps the old set on error. Files are scripts as SQL
-Server writes them - `GO` lines between procedures, `SET ANSI_NULLS ON` and
-the like skipped.
-
-`Kurwa.Sql.Procedural` runs them, and runs every T-SQL batch too, since a
-batch can DECLARE and EXEC like a body. It parses control flow around the data
-statements `Kurwa.Sql.Parser` already knows and interprets it, producing
-events - results, notices, errors, procedure returns - that the frontend turns
-into its own protocol; nothing in it is TDS. What it covers is what a
-procedure over a set needs: parameters with defaults and OUTPUT, scalar
-variables, IF/ELSE and blocks, comparisons, boolean logic, IS NULL, IN, EXISTS,
-`+` and `-`, RETURN codes, THROW and RAISERROR with SQL Server's semantics
-(RAISERROR below severity 11 is a message; at 11 or above it is an error and
-the body goes on; THROW stops it), PRINT, nested EXEC by position or name with
-OUTPUT and `EXEC @rc =`, to SQL Server's limit of 32 levels.
-
-Two choices that differ from a default SQL Server:
-
-* **A failing statement stops the procedure**, as under `SET XACT_ABORT ON`,
-  which is how most procedures are written to run. Under SQL Server's default
-  the next statement would run; there is no rollback here to make that safe.
-* **`IF NOT EXISTS (SELECT ... WHERE [key] = x) INSERT ... VALUES (x)` is one
-  statement**, the atomic `add_new`, not a check followed by an insert. In SQL
-  Server the same text races without a lock hint; here it has one winner.
-
-Refused by name: WHILE, cursors, TRY/CATCH, CASE, dynamic SQL, and table
-variables and temporary tables, which are tables with columns - the one thing
-this store is not.
-
-Over TDS, `SET NOCOUNT ON` inside a procedure sends no DONEINPROC for
-statements without a result set, as SQL Server does. That is not a nicety:
-clients read OUTPUT values once the results are done, and the extra tokens
-left pymssql reading stale ones. pymssql's `callproc` still hands OUTPUT values
-back a call late - FreeTDS reads them lazily, and whether real SQL Server
-avoids that has not been checked here - so pymssql code reads them through
-`EXEC ..., @v OUTPUT; SELECT @v` in a batch, which works.
-
-## The MongoDB frontend
-
-`Kurwa.Mongo` speaks OP_MSG - and OP_QUERY, which drivers still use for the
-first `hello` of a connection - with its own BSON codec, and maps commands
-straight onto `Kurwa` and `Kurwa.Namespace`; there is no SQL in between. A
-collection is a set and a document is `{_id: key}`. In the database `kurwadb`
-a collection is the set of its name, the same one SQL and Redis see; in any
-other database it is the set `db.collection`.
-
-* **`_id`.** A string `_id` is the key itself. Anything else - an ObjectId, a
-  number, a document - is keyed by its BSON bytes behind a NUL byte, which no
-  string key starts with. Such a key is never decoded back into a value,
-  because nothing returns keys it was not asked about: a `find` answers with
-  the `_id`s the client sent.
-* **What can be asked.** `find`, `count`, `delete` and `countDocuments`' `$match`
-  stage take `{_id: v}`, `$eq` or `$in`. An empty filter, or one on any other
-  field, is a scan and refused. `insert` goes through `add_new`, so a second
-  insert of an `_id` is the duplicate-key error MongoDB itself gives - the
-  single winner that needed adding for SQL and Redis is MongoDB's ordinary
-  semantics. `update` accepts only the shape that sets nothing:
-  `{$setOnInsert: {}}` with `upsert`, which is how MongoDB code says "add if
-  new". A document with a field other than `_id` is refused rather than
-  half-stored; `expireAt`, a date, becomes the key's TTL.
-* **Topology.** A node answers `hello` as a `mongos` does (`msg: "isdbgrid"`),
-  never as a replica set member. Drivers then treat every node they are given
-  as a router - any of them takes any request, and a driver fails over between
-  them - which is what a leaderless store is. Measured: PyMongo against three
-  nodes reports a Sharded topology of three Mongos; with one node killed,
-  writes carried on without an error.
-* **Auth.** SCRAM-SHA-256 over `saslStart` / `saslContinue`, the same exchange
-  as PostgreSQL's (`Kurwa.Pg.Auth`), with or without `skipEmptyExchange`.
-  `saslSupportedMechs` in `hello` says so.
-* **Transactions.** `commitTransaction` succeeds, since the writes already did.
-  `abortTransaction` fails with a message that nothing was rolled back:
-  MongoDB has no warnings, and silence would claim a rollback.
-
 ## The Redis frontend
 
 `Kurwa.Resp` speaks RESP2 and RESP3. The mapping takes the two Redis types that
@@ -689,8 +453,7 @@ is how Redis users name things.
 
 ### One winner without a leader
 
-`Kurwa.add_new/2` - `SET NX`, `SETNX`, and SQL's `INSERT ... ON CONFLICT DO
-NOTHING` - adds a key only if it is absent, and of any number of concurrent
+`Kurwa.add_new/2` - `SET NX` and `SETNX` - adds a key only if it is absent, and of any number of concurrent
 calls for one absent key, at most one is told it did.
 
 Each replica decides for itself, atomically: the shard process is the only
@@ -722,7 +485,7 @@ against `add`'s 40 on three nodes.
   commands - are refused with the reason, as everywhere.
 
 Replies are collected and written once per read from the socket, so a pipeline
-is one write; the same thing doubled the PostgreSQL frontend's prepared rate.
+is one write.
 Against Redis, with the same client driving both, kurwadb is 15-20% behind one
 request at a time and 2.2 times behind pipelined - see PERFORMANCE.md.
 
@@ -747,13 +510,8 @@ the "key = hash(value)" model - and its arena plus separate index is a different
 blueprint for immutable on-disk sets than the LSM one, worth having if content
 addressing ever becomes the point.
 
-**Cheaper TLS on TDS.** A lookup costs about 11 µs on the server; through
-tedious it is 80 000 a second without TLS and 48 000 with it. The TLS path
-goes through `:ssl`'s processes in passive mode on every message; active mode,
-or caching the parsed statement of an `sp_executesql` text, would cut it.
-
-**TLS on the MySQL, Redis and MongoDB ports.** PostgreSQL has it; the others
-accept clients whose default does not insist on it, which is most of them.
+**TLS on the Redis port.** Clients whose default does not insist on it
+connect in the clear today.
 
 **Faster pipelines.** Pipelined, Redis answers 2.2 times as many lookups. The
 sixteen reads of a pipeline run one after another through the full read path;

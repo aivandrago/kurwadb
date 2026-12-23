@@ -844,7 +844,7 @@
          kurwadb's own JavaScript and Go clients compute the ring and send each key to one
          of its replicas, which on five nodes takes reads from 44 500 to 55 400 a second.</p>
 
-      <h3>Every protocol, one path</h3>
+      <h3>Both protocols, one path</h3>
       <p>One node, 64 clients, the protocol's own benchmark tool driving it. They land close
          together because none of them is what a request costs - the path behind the wire
          is the same for all of them:</p>
@@ -853,18 +853,10 @@
           <thead><tr><th scope="col">Protocol</th><th scope="col">Driven by</th><th scope="col">Membership checks / sec</th></tr></thead>
           <tbody>
             <tr><td>HTTP</td><td><code>ab</code> ×4, keep-alive</td><td class="num">136 500</td></tr>
-            <tr><td>PostgreSQL, prepared</td><td><code>pgbench</code></td><td class="num">135 700 – 146 700</td></tr>
-            <tr><td>MySQL</td><td><code>mysqlslap</code></td><td class="num">128 400 – 133 200</td></tr>
             <tr><td>Redis (RESP)</td><td><code>redis-benchmark</code></td><td class="num">110 700 – 129 000</td></tr>
-            <tr><td>MongoDB</td><td>Node.js driver</td><td class="num">75 500 – 79 500</td></tr>
-            <tr><td>SQL Server, over TLS</td><td>tedious</td><td class="num">45 700 – 55 400</td></tr>
           </tbody>
         </table>
       </div>
-      <p>MongoDB and SQL Server read lower for their clients' sake, not the server's: a
-         Node.js driver is one thread per process, and tedious does TLS in JavaScript.
-         On the server, one <code>findOne</code> is 5.7 µs and one <code>sp_executesql</code>
-         lookup about the same.</p>
 
       <h3>Against Redis, on the same machine</h3>
       <p>Not our numbers against someone's published ones - Redis 8.0.3 built here, both
@@ -946,54 +938,10 @@ member kurwa3@10.0.0.3 down</span>
   </section>
 
   <section class="row">
-    <div class="rail"><span class="eyebrow">PostgreSQL</span></div>
+    <div class="rail"><span class="eyebrow">Redis</span></div>
     <div class="col">
-      <h2>psql, mysql, sqlcmd, mongosh, redis-cli, and the driver you already have</h2>
-      <p>kurwadb speaks the PostgreSQL wire protocol. A set is a table with one column,
-         <code>key</code>, and the queries are the ones a set can answer without a scan.</p>
-<pre><span class="k">INSERT INTO</span> seen <span class="k">VALUES</span> ('order:1'), ('order:2');
-<span class="c">INSERT 0 2</span>
-
-<span class="k">SELECT</span> key <span class="k">FROM</span> seen <span class="k">WHERE</span> key <span class="k">IN</span> ('order:1', 'order:3');
-<span class="c"> key
----------
- order:1
-(1 row)</span>
-
-<span class="k">DELETE FROM</span> seen <span class="k">WHERE</span> key = 'order:1';
-<span class="c">DELETE 1</span>
-
-<span class="k">SELECT</span> * <span class="k">FROM</span> seen;
-<span class="c">ERROR:  SELECT from seen without WHERE key = ... would be a scan, and there are none</span></pre>
-      <p>Prepared statements and binary results, so psycopg and node-postgres work as they
-         are; <code>\dt</code> lists sets and <code>\d</code> describes one. There are no
-         transactions — <code>BEGIN</code> is accepted because drivers send it unasked,
-         and <code>ROLLBACK</code> says nothing was rolled back. Around 140,000 prepared
-         statements a second under pgbench, on one node.</p>
-      <p><code>CREATE SCHEMA analytics</code>, and <code>analytics.events</code> is the set
-         named <code>analytics.events</code>. The catalogs are modelled well enough for a GUI:
-         DBeaver's navigator lists schemas, tables and the <code>key</code> column, and its
-         table designer is told at <code>CREATE TABLE</code> that the one column is called
-         <code>key</code>, rather than finding out on the first insert.</p>
-      <p>The same tables answer over the MySQL protocol, to <code>mysql</code>,
-         <code>mariadb</code> and the MySQL connectors — <code>INSERT IGNORE</code>,
-         prepared statements, <code>SHOW TABLES</code>, columns named the way MySQL names
-         them — around 130,000 queries a second.</p>
-      <p>And SQL Server: <code>sqlcmd</code>, ODBC and tedious connect over TLS, as they do by
-         default, T-SQL's <code>IF NOT EXISTS (…) INSERT</code> is an insert with one
-         winner, and stored procedures run from <code>.sql</code> files deployed with the
-         node. SQL Server Management Studio connects too, and its Object Explorer shows
-         <code>kurwadb</code> beside the system databases with every set as a table. SSMS
-         does not ask a server what it is in a few queries: it runs dozens of generated
-         batches across <code>sys.*</code> views and reads every column by type. So its answers
-         were recorded once against a real SQL Server, with their exact types, and kurwadb
-         replays them with its own databases, schemas and sets in the rows - all 60 of a
-         recorded session match.</p>
-      <p>And MongoDB: a collection is a set, a document is <code>{_id: key}</code>, a second
-         insert of an <code>_id</code> is <code>E11000</code> with one winner, and every node
-         answers as a <code>mongos</code>, so a driver given several nodes fails over between
-         them on its own.</p>
-      <p>It speaks RESP too. Redis sets are named sets, Redis keys are the default set, and
+      <h2>redis-cli, and the Redis driver you already have</h2>
+      <p>kurwadb speaks RESP2 and RESP3. Redis sets are named sets, Redis keys are the default set, and
          the idempotency check works as it does against Redis:</p>
 <pre><span class="k">SET</span> order:1 x <span class="k">EX</span> 3600 <span class="k">NX</span>     <span class="c">OK</span>
 <span class="k">SET</span> order:1 x <span class="k">EX</span> 3600 <span class="k">NX</span>     <span class="c">(nil)</span>
@@ -1026,7 +974,7 @@ member kurwa3@10.0.0.3 down</span>
     <div class="rail"><span class="eyebrow">Clients</span></div>
     <div class="col">
       <h2>Its own clients, for when a driver is not enough</h2>
-      <p>Any PostgreSQL, Redis or MongoDB driver works, but a generic driver talks to one
+      <p>Any Redis driver works, but a generic driver talks to one
          address. kurwadb's own clients - <a href="https://github.com/aivandrago/kurwadb/tree/main/clients/js">JavaScript</a>,
          no dependencies, and <a href="https://github.com/aivandrago/kurwadb/tree/main/clients/go">Go</a>,
          standard library only - learn every node from one, rebuild the ring bit for bit,

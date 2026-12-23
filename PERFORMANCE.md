@@ -25,11 +25,6 @@ bench/http.sh                                      # the HTTP gateway, via Apach
 bench/lsm_http.sh                                  # both engines over HTTP, 1M keys, hits on disk
 MIX_ENV=test mix run --no-start bench/quorum_parts.exs  # a quorum read, timed in parts
 bench/client_ceiling.sh                            # is the load generator the ceiling?
-bench/pg.sh                                        # the PostgreSQL frontend under pgbench
-bench/mysql.sh                                     # the MySQL frontend under mysqlslap
-bench/mongo.sh                                     # the MongoDB frontend under the Node.js driver
-bench/mssql.sh                                     # the SQL Server frontend under tedious, over TLS
-MIX_ENV=test mix run --no-start bench/frontend_latency.exs  # one client through the PG and TDS frontends
 REDIS_DIR=... bench/versus.sh                      # against Redis: HTTP, and RESP with RESP
 ```
 
@@ -154,99 +149,18 @@ reconnects per request is benchmarking TCP.
 `POST /batch` is the pipelining equivalent and remains the right tool above a few
 thousand keys per second.
 
-## The PostgreSQL frontend
+## The SQL and MongoDB frontends (removed)
 
-`bench/pg.sh`: one node, 100 000 keys, `SELECT key FROM kurwa WHERE key = ...`
-with a random key that is present (hit) or not (miss), 64 clients over four
-pgbench threads, ten seconds per run, two runs, 0.10.0:
-
-| pgbench mode | hit | miss |
-|---|---|---|
-| `simple` - one Query message | 136 500 – 146 600 tps | 135 400 – 143 500 tps |
-| `extended` - Parse, Bind, Describe, Execute, Sync each time | 126 800 – 133 700 tps | 125 300 – 131 900 tps |
-| `prepared` - Bind, Execute, Sync | **135 700 – 142 600 tps** | **138 600 – 142 600 tps** |
-
-The first version answered prepared statements at 70 000 and the extended mode
-at 62 000, half of the simple protocol. Nothing in the SQL was slow: the server
-wrote each reply message with its own syscall, so a prepared statement's three
-replies were three writes. Collecting the replies and writing them once the
-input in hand is handled - which is when PostgreSQL itself flushes - took both
-to the simple protocol's rate.
-
-An earlier version of this section noted that these were within a few percent
-of Redis over RESP and suggested the gap Redis held over HTTP was HTTP and
-JSON. The RESP frontend measured that properly, one client against both
-servers, and the suggestion was wrong: see the next section.
-
-## The MySQL frontend
-
-`bench/mysql.sh`: one node, 100 000 keys, 64 clients in mysqlslap's threads,
-640 000 `SELECT \`key\` FROM kurwa WHERE \`key\` = ...` per run, text protocol,
-two runs, 0.13.0:
-
-| | queries/sec |
-|---|---|
-| key present | 128 400 – 133 200 |
-| key absent | 127 000 – 130 500 |
-
-The same as the other three protocols, within their noise: HTTP 124-132k,
-RESP 125-129k, PostgreSQL 136-147k. Which is the result of the RESP section
-again from another side - none of these wire formats is what a request costs.
-
-## The SQL Server frontend
-
-`bench/mssql.sh`: one node, 100 000 keys, `SELECT [key] FROM kurwa WHERE
-[key] = @k` through tedious as `sp_executesql`, 64 connections, 0.15.0:
-
-| | key present | key absent |
-|---|---|---|
-| TLS (tedious's default), 4 processes × 16 | 48 200 – 48 800 /sec | 47 700 – 48 700 /sec |
-| TLS, 2 × 32 / 8 × 8 | 46 600 / 45 700 /sec | |
-| login-only encryption, then plain | 81 600 /sec | 78 300 /sec |
-
-More client processes do not help, so this ceiling is the server's - and
-encryption is most of it. The rest, measured in-process per request:
-
-| | |
-|---|---|
-| decode the RPC: headers, parameters, UTF-16 | 6.1 µs |
-| parse the T-SQL | 2.3 µs |
-| the lookup | 1.1 µs |
-| encode COLMETADATA, ROW, DONE, packets | 1.3 µs |
-
-About 11 µs (`bench/mssql_server_cost.exs`). The difference between the TLS
-and plain rows above is encryption, about 40% of the throughput on this path,
-where every message passes through `:ssl`'s connection processes. Both have an
-obvious next step - see "Cheaper TLS on TDS" in ARCHITECTURE.md.
-
-## The MongoDB frontend
-
-`bench/mongo.sh`: one node, 100 000 keys, `findOne({_id})` through the
-official Node.js driver, 64 operations in flight, 0.14.0:
-
-| Node processes × in flight | key present | key absent |
-|---|---|---|
-| 2 × 32 | 57 000 ops/sec | 60 700 ops/sec |
-| 4 × 16 | 75 500 – 79 500 ops/sec | 70 200 – 76 500 ops/sec |
-| 8 × 8 | 77 800 ops/sec | 76 600 ops/sec |
-
-Lower than the other protocols, and the table says whose ceiling it is: more
-client processes stop helping at about 77 000, on a machine the clients share
-with the server. The server side, measured in-process with no client
-(`bench/mongo_server_cost.exs`):
-
-| per `findOne` | |
-|---|---|
-| decode the OP_MSG, run `find`, encode the reply | 5.7 µs |
-| of which the lookup, `Kurwa.fetch` | 0.87 µs |
-
-So the frontend's own cost is BSON and command handling, about 5 µs a request -
-the most of any frontend, and still a small fraction of what the driver spends
-on its side of each request.
+The PostgreSQL, MySQL, SQL Server and MongoDB frontends were removed after
+0.18.0, with their benchmarks. Their measurements, and the scripts that took
+them, are in tag `v0.18.0`. In short: every wire format landed within its
+noise of the others (HTTP 124-132k, RESP 125-129k, PostgreSQL 136-147k, MySQL
+127-133k requests a second on one node), which is why none of them was what
+a request cost.
 
 ## SET NX: one winner, two round trips
 
-`Kurwa.add_new/2` - `SET NX`, `INSERT ... ON CONFLICT DO NOTHING` - asks the
+`Kurwa.add_new/2` - `SET NX` - asks the
 first replica in a key's preference list alone, then the rest (see
 ARCHITECTURE.md, "One winner without a leader"). `bench/cluster.exs`, three
 nodes, 0.12.0, two runs:
@@ -345,7 +259,7 @@ release was held until it was not. Both versions were measured on
 
 Medians: two runs of the single-node and HTTP rows, three of the cluster
 rows; the one-client frontend rows are the minimum of seven rounds, median of
-three runs each (`bench/frontend_latency.exs`). The machine was busy that
+three runs each (`bench/frontend_latency.exs`, in tag `v0.18.0`). The machine was busy that
 day - load average 5 to 15, a video call - and every figure sits inside
 the noise bands above except the ones that moved because of a change below.
 
@@ -370,7 +284,7 @@ What the first cut cost, and what paid for it:
   catalog queries.
 * **Regex literals are compiled on every use since OTP 28.** The ones on
   request paths - the catalog check, `USE` in T-SQL, MySQL's column naming -
-  are compiled once through `Kurwa.Re`; a set name is checked by a byte walk
+  are compiled once through `Kurwa.Re` (removed with those frontends); a set name is checked by a byte walk
   instead of a regex (690 ns before).
 * **Settings were read with `Application.get_env/3`**, five or six times per
   request at about 45 ns each. They are copied into `:persistent_term` at

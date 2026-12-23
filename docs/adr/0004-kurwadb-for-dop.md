@@ -4,6 +4,8 @@
   the many connectors (psql, mysql and the other CLI protocols) are not needed any more; what matters most is the
   fastest and best fit for dop"); phase 2 started 2026-12-22 with document chunks as option 1 (§5)
 * **Date:** 2026-12-20
+* **Amended by:** [ADR 0018](0018-remove-sql-and-mongo-frontends.md) (2026-12-23): the PostgreSQL, MySQL, MongoDB and
+  SQL Server frontends are removed from `main`; the "Nothing is deleted" bullet below no longer holds for them.
 * **Supersedes:** the multi-frontend direction for devops-operator; [ADR 0002](0002-valued-sets.md) (valued sets in the
   cluster) and [ADR 0003](0003-kurwa-core-rust-for-agents.md) (kurwa-core with a server mode and wire protocols).
   [ADR 0001](0001-key-only-distributed-set.md) stays the record of the Elixir cluster.

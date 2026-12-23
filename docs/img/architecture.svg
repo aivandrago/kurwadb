@@ -53,7 +53,7 @@
     <rect x="40" y="420" width="250" height="60" rx="6"/><rect x="330" y="420" width="190" height="60" rx="6"/><rect x="560" y="420" width="170" height="60" rx="6"/><rect x="770" y="420" width="150" height="60" rx="6"/>
   </g>
   <g text-anchor="middle" fill="#0f172a">
-    <text x="165" y="444" font-weight="600">frontends</text><text x="165" y="463" font-size="11" fill="#475569">HTTP, 9P, PG, MySQL, Mongo, TDS, RESP</text>
+    <text x="165" y="444" font-weight="600">frontends</text><text x="165" y="463" font-size="11" fill="#475569">HTTP, 9P, RESP</text>
     <text x="425" y="444" font-weight="600">coordinator</text><text x="425" y="463" font-size="11" fill="#475569">Lamport LWW, quorum r/w</text>
     <text x="645" y="444" font-weight="600">ring, n = 3</text><text x="645" y="463" font-size="11" fill="#475569">handoff, anti-entropy</text>
     <text x="845" y="444" font-weight="600">engines</text><text x="845" y="463" font-size="11" fill="#475569">ETS or LSM</text>

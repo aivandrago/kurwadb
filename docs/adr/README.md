@@ -22,5 +22,6 @@ Numbers in every ADR are marked *measured* (a script in `bench/` or the live sto
 | [0015](0015-secret-guard.md) | Write-time secret guard | proposed | dop's 13 detectors + exact values in the store, shared test vectors; refuse by default, mask for the audit |
 | [0016](0016-distributed-mode.md) | Distributed mode for Kubernetes | proposed | Raft (openraft) over the same command frames; StatefulSet of 3; one async API for embedded and cluster |
 | [0017](0017-phase-3-whole-dop-state.md) | Phase 3: the whole dop state | proposed | every remaining SQLite table and JSON file into collections, lowest risk first, with the phase-2 dual-write pattern; txn, unique, TTL, migrations; SQLite kept only as an export format |
+| [0018](0018-remove-sql-and-mongo-frontends.md) | Remove the SQL and MongoDB frontends | accepted | the PostgreSQL, MySQL, MongoDB and SQL Server frontends, the SQL layer and stored procedures leave `main`; the cluster, HTTP, RESP and 9P stay |
 
 Order of work: [POSITIONING.md § Roadmap order](../POSITIONING.md#roadmap-order).

@@ -21,7 +21,7 @@ defmodule Kurwa.Metrics do
 
   alias Kurwa.Config
 
-  @frontends [:http, :pg, :resp, :mysql, :mongo, :mssql, :ninep]
+  @frontends [:http, :resp, :ninep]
   @per_frontend 3
   @coordinator [:reads, :writes]
   @clients :kurwa_metrics_clients
@@ -537,19 +537,11 @@ defmodule Kurwa.Metrics do
   end
 
   defp port(:http), do: if(Config.get(:start_gateway), do: Config.get(:http_port))
-  defp port(:pg), do: if(Config.get(:start_pg), do: Config.get(:pg_port))
   defp port(:resp), do: if(Config.get(:start_resp), do: Config.get(:resp_port))
-  defp port(:mysql), do: if(Config.get(:start_mysql), do: Config.get(:mysql_port))
-  defp port(:mongo), do: if(Config.get(:start_mongo), do: Config.get(:mongo_port))
-  defp port(:mssql), do: if(Config.get(:start_mssql), do: Config.get(:mssql_port))
   defp port(:ninep), do: if(Config.get(:start_9p), do: Config.get(:ninep_port))
 
   @ids %{
-    kurwa_pg: :pg,
     kurwa_resp: :resp,
-    kurwa_mysql: :mysql,
-    kurwa_mongo: :mongo,
-    kurwa_mssql: :mssql,
     kurwa_9p: :ninep
   }
 

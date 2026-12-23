@@ -6,7 +6,7 @@ defmodule Kurwa.MetricsTest do
   test "a request through the stack shows up at every layer it passed" do
     for i <- 1..50, do: :ok = Kurwa.add("metrics-#{i}")
     for i <- 1..50, do: true = Kurwa.member?("metrics-#{i}")
-    Kurwa.Metrics.measure(:pg, fn -> :ok end)
+    Kurwa.Metrics.measure(:resp, fn -> :ok end)
 
     snapshot =
       eventually(fn ->
@@ -28,20 +28,19 @@ defmodule Kurwa.MetricsTest do
   end
 
   test "an open connection is listed as a client, named as it named itself" do
-    {:ok, server} = ThousandIsland.start_link(port: 0, handler_module: Kurwa.Pg.Server)
+    {:ok, server} = ThousandIsland.start_link(port: 0, handler_module: Kurwa.Resp.Server)
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
 
-    {socket, _} =
-      Kurwa.PgClient.connect(port, user: "alice", params: [{"application_name", "metrics-test"}])
-
-    Kurwa.PgClient.query(socket, "SELECT 1")
+    {:ok, socket} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false], 2_000)
+    :ok = :gen_tcp.send(socket, "CLIENT SETNAME metrics-test\r\n")
+    {:ok, "+OK\r\n"} = :gen_tcp.recv(socket, 0, 2_000)
 
     client =
       eventually(fn ->
-        Enum.find(Kurwa.Metrics.snapshot().clients, &(&1.app == "metrics-test"))
+        Enum.find(Kurwa.Metrics.snapshot().clients, &(&1.app == "metrics-test" and &1.requests >= 1))
       end)
 
-    assert %{frontend: :pg, user: "alice", requests: 1} = client
+    assert %{frontend: :resp} = client
     assert client.peer =~ "127.0.0.1:"
 
     :gen_tcp.close(socket)

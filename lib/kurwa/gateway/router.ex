@@ -198,8 +198,7 @@ defmodule Kurwa.Gateway.Router do
       engine: inspect(info.engine),
       local_keys: info.local_keys,
       lamport: info.lamport,
-      cache: info.cache,
-      procedures: %{count: length(Kurwa.Procedures.names()), hash: Kurwa.Procedures.hash()}
+      cache: info.cache
     })
   end
 

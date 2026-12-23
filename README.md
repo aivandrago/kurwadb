@@ -18,7 +18,7 @@ KurwaDB has two editions in this repository:
 | Code | [`core/`](core) (Rust, `kurwa-core`), [`bindings/node`](bindings/node) (`@kurwa/core`, N-API), [`cli/`](cli/README.md) (`kurwa`) | [`lib/`](lib) (Elixir), [`native/`](native) (Rust NIF), [`clients/`](clients) (JS, Go) |
 | Data | typed records + secondary indexes, BM25, int8 vectors with hybrid search and an in-process static embedding model, TTL cache, fail-closed counters, hash-chained streams | keys with Lamport-stamped LWW, TTL, named sets |
 | Durability | write-ahead log + snapshots, one process per directory | quorum replication (`n=3 r=2 w=2`), hinted handoff, anti-entropy; ETS or LSM engine |
-| Protocols | in-process API, read-only CLI | HTTP, 9P, PostgreSQL, MySQL, MongoDB, SQL Server (TDS), Redis (RESP2/3) |
+| Protocols | in-process API, read-only CLI | HTTP, 9P, Redis (RESP2/3) |
 
 * **Next** (proposed, [ADR index](docs/adr/README.md)): context pack (0006), semantic answer cache with dependency
   invalidation (0007), episodic task memory (0008), vector tiers with memory-mapped segments (0009), temporal facts
@@ -106,17 +106,13 @@ this event", seen-URL frontiers.
 
 ## Status
 
-Working, with 246 unit tests and 15 cluster tests — and both storage engines
+Working, with 285 tests and 21 cluster tests — and both storage engines
 pass the same suite.
 
 ```sh
-mix test                          # 372 tests, ~3s
-mix test --include cluster        # 19 more, ~14s: three real nodes, three real BEAMs
+mix test                          # 285 tests, ~7s
+mix test --include cluster        # 21 more, ~14s: three real nodes, three real BEAMs
 KURWA_TEST_ENGINE=lsm mix test    # the same suite against the on-disk engine
-mix test --include psql           # the real psql against the PostgreSQL frontend
-mix test --include mysql          # the real mysql client against the MySQL frontend
-mix test --include mongo          # the real mongosh against the MongoDB frontend
-mix test --include mssql          # Microsoft's sqlcmd against the SQL Server frontend, over TLS
 ```
 
 The cluster tests boot actual distributed nodes and assert the guarantees this
@@ -145,8 +141,7 @@ To look into a store, also while the operator has it open: the read-only `kurwa`
 ([`cli/`](cli/README.md), [ADR 0005](docs/adr/0005-read-only-inspection.md)) shows stats, keys, values, search hits
 with their scores, and verifies checksums and hash chains.
 
-The Elixir server below (the cluster, the HTTP gateway and the PostgreSQL, MySQL, MongoDB, SQL Server, Redis and 9P
-frontends) stays in this repository and in tag `v0.18.0`, but it is **not maintained for devops-operator**: the
+The Elixir server below (the cluster, the HTTP gateway and the Redis and 9P frontends) stays in this repository and in tag `v0.18.0`, but it is **not maintained for devops-operator**: the
 operator talks to none of those protocols, and changes for it land in the embedded edition only.
 
 ## Quick start
@@ -177,9 +172,8 @@ curl      localhost:4040/info
 
 ### Docker
 
-`deploy/` runs a three-node cluster (n=3, r=2, w=2) with every frontend on,
-the on-disk engine, a volume per node and the procedures from
-`deploy/procedures`. Only the first node is published:
+`deploy/` runs a three-node cluster (n=3, r=2, w=2) with HTTP and the Redis
+protocol on, the on-disk engine and a volume per node:
 
 ```sh
 cd deploy
@@ -188,12 +182,11 @@ docker compose up -d --build
 docker compose --profile demo up -d   # optional: steady traffic to watch
 ```
 
-The token is the password for every protocol, with any user name. Host ports
-default to 1433 for SQL Server and the 2xxxx range for the rest, out of the
-way of a developer machine's own databases. `docker build --target test .`
-runs the suite against both engines inside the build, Rust NIF included, and
-`deploy/smoke.sh HOST` runs every driver check in `test/drivers` against a
-running cluster over the network.
+The token is the bearer token for HTTP and the Redis `AUTH` password. Host
+ports default to the 2xxxx range, out of the way of a developer machine's own
+servers. `docker build --target test .` runs the suite against both engines
+inside the build, Rust NIF included, and `deploy/smoke.sh HOST` runs the
+driver check in `test/drivers` against a running cluster over the network.
 
 ### Dashboard
 
@@ -203,8 +196,7 @@ them - from clients into a frontend, down to the shards, and across to the
 other replicas - along with requests per second, errors and latency per
 protocol, open connections, scheduler load, memory and keys per shard.
 Every open connection is listed - protocol, client address, the application
-it named (`application_name` in PostgreSQL, the LOGIN7 app name in SQL Server,
-the driver's metadata in MongoDB, `CLIENT SETNAME` in Redis), user, how long
+it named (`CLIENT SETNAME` in Redis), user, how long
 and how many requests - and drawn as a dot above its frontend. It polls
 `/dashboard/state` once a second, which asks every member for its
 `Kurwa.Metrics` snapshot. Both are open without the token: they carry rates,
@@ -263,58 +255,6 @@ Off by default; port 564 is the registered one but needs privileges to bind.
 `/keys`, `/b64` and `/sets/<set>` refuse to be listed - kurwadb has no scans,
 and an empty listing would be a lie.
 
-## PostgreSQL
-
-`psql` and the PostgreSQL drivers connect as they would to PostgreSQL. A set is
-a table with one column, `key`; the default set is the table `kurwa`.
-
-```sh
-KURWA_PG=1 KURWA_PG_PORT=5433 iex -S mix
-psql "host=127.0.0.1 port=5433 dbname=kurwadb"
-```
-
-```sql
-INSERT INTO seen VALUES ('order:1'), ('order:2');
-INSERT INTO seen (key, ttl) VALUES ('session:9', 3600);   -- expires in an hour
-SELECT key FROM seen WHERE key IN ('order:1', 'order:3'); -- the members among these
-SELECT key FROM seen WHERE key = ANY($1);                 -- the same, one text[] parameter
-SELECT EXISTS (SELECT 1 FROM seen WHERE key = $1);
-DELETE FROM seen WHERE key = 'order:1';                   -- DELETE 1, or DELETE 0 if it was not there
-INSERT INTO seen VALUES ($1) ON CONFLICT DO NOTHING;       -- INSERT 0 1 for one caller, 0 0 for the rest
-SELECT kurwa_ttl('seen', 'session:9'), kurwa_count();
-\dt                                                       -- sets, as tables
-```
-
-Schemas are namespaces for sets: `CREATE SCHEMA analytics`, then
-`analytics.events` is the set named `analytics.events` - so a set made over
-HTTP with a dot in its name shows up inside a schema. `DROP SCHEMA` works while
-no set in it has keys. There is one database, `kurwadb`. The catalogs are
-modelled well enough for GUI tools: DBeaver's navigator lists schemas, tables
-and the `key` column (`test/drivers/JdbcCheck.java` runs its queries through
-pgjdbc), and a table designer that names the column anything but `key` is told
-so at `CREATE TABLE`.
-
-Without a `WHERE key`, a `SELECT` or `DELETE` is refused with the reason: it
-would be a scan. Simple and extended protocol, text and binary formats, so
-prepared statements in psycopg, node-postgres and the like work; the scripts in
-`test/drivers/` check two of them. `BEGIN` and `COMMIT` are accepted because
-drivers send them unasked, but there are no transactions: every statement takes
-effect when it runs, and `ROLLBACK` says so.
-
-With `auth_token` set, the password is the token and the method is
-SCRAM-SHA-256, as in PostgreSQL 14 and later; `KURWA_PG_AUTH=md5` or `password`
-for old clients. Give it a certificate and it does TLS, and over TLS it offers
-SCRAM-SHA-256-PLUS, so `channel_binding=require` works:
-
-```sh
-KURWA_PG=1 KURWA_AUTH_TOKEN=s3cret \
-KURWA_PG_TLS_CERT=server.crt KURWA_PG_TLS_KEY=server.key iex -S mix
-PGPASSWORD=s3cret psql "host=127.0.0.1 port=5432 dbname=kurwadb sslmode=require channel_binding=require"
-```
-
-The reasons for each choice are in
-[ARCHITECTURE.md](ARCHITECTURE.md#the-postgresql-frontend).
-
 ## Redis protocol
 
 `redis-cli`, `redis-benchmark` and Redis clients connect as they would to Redis.
@@ -346,134 +286,6 @@ what changed; `MULTI`/`EXEC` queue and run in order, without isolation from
 other clients. RESP2 and RESP3, pipelining, `AUTH` with `auth_token`.
 `test/drivers/redis_py_check.py` runs redis-py against it.
 
-## MySQL protocol
-
-`mysql`, `mariadb` and the MySQL connectors (PyMySQL, Connector/Python, mysql2)
-connect as they would to MySQL 8. The tables are the same as over PostgreSQL;
-`key` is a reserved word in MySQL, so it is written with backticks:
-
-```sh
-KURWA_MYSQL=1 KURWA_MYSQL_PORT=3307 iex -S mix
-mysql -h 127.0.0.1 -P 3307 kurwadb
-```
-
-```sql
-INSERT INTO seen VALUES ('order:1'), ('order:2');          -- 2 rows affected
-INSERT IGNORE INTO seen VALUES ('order:1'), ('order:3');   -- 1 row affected: only the new one
-SELECT `key` FROM seen WHERE `key` IN (?, ?);             -- prepared, binary protocol
-DELETE FROM seen WHERE `key` = 'order:1';                 -- 1, or 0 if it was not there
-SHOW TABLES;  DESCRIBE seen;  SHOW VARIABLES LIKE 'version%';
-```
-
-`INSERT IGNORE` has one winner among concurrent inserts, like `SET NX`.
-Authentication is `caching_sha2_password` or `mysql_native_password`, with
-`auth_token` as the password; TLS is not offered on this port, which clients'
-default `ssl-mode=PREFERRED` accepts. Columns are named as MySQL names them, so
-dictionary cursors find `DATABASE()` under that name. `test/drivers/` has
-PyMySQL, Connector/Python and mysql2 checks.
-
-## MongoDB protocol
-
-`mongosh` and the MongoDB drivers connect as they would to a `mongos`. A
-collection is a set and a document is `{_id: key}`; in the database `kurwadb` a
-collection is the set of the same name, so `seen` is the table SQL sees:
-
-```sh
-KURWA_MONGO=1 KURWA_MONGO_PORT=27018 iex -S mix
-mongosh mongodb://127.0.0.1:27018/kurwadb
-```
-
-```js
-db.seen.insertMany([{_id: "order:1"}, {_id: "order:2"}])
-db.seen.insertOne({_id: "order:1"})                    // E11000 duplicate key, one winner
-db.seen.find({_id: {$in: ["order:1", "order:3"]}})     // [{_id: "order:1"}]
-db.seen.updateOne({_id: "job:9"}, {$setOnInsert: {}}, {upsert: true})
-db.seen.insertOne({_id: "s", expireAt: new Date(Date.now() + 3600e3)})  // a TTL
-db.seen.find({})                                       // error: it would be a scan
-```
-
-Filters are on `_id` only, and a document has no fields but `_id` (and
-`expireAt`, which becomes the key's TTL). Every node answers `hello` as a
-`mongos`, so a driver given several nodes - `mongodb://n1,n2,n3/` - treats them
-as routers and fails over between them. SCRAM-SHA-256 with `auth_token` as the
-password, for any user. `abortTransaction` is an error that says nothing was
-rolled back. `test/drivers/` has PyMongo and Node.js driver checks.
-
-## SQL Server protocol (TDS)
-
-`sqlcmd`, ODBC Driver 18, tedious, pymssql and the other SQL Server drivers
-connect as they would to SQL Server 2022. The tables are the PostgreSQL and
-MySQL ones, written the T-SQL way:
-
-```sh
-KURWA_MSSQL=1 KURWA_MSSQL_PORT=1434 iex -S mix
-sqlcmd -S tcp:127.0.0.1,1434 -U app -P "$KURWA_AUTH_TOKEN" -C
-```
-
-```sql
-INSERT INTO seen VALUES (N'order:1'), (N'order:2');
-SELECT [key] FROM dbo.seen WHERE [key] IN (@a, @b);            -- sp_executesql from drivers
-SELECT TOP 1 [key] FROM seen WHERE [key] = 'order:1';
-IF NOT EXISTS (SELECT 1 FROM seen WHERE [key] = @k)
-  INSERT INTO seen VALUES (@k);                               -- one winner, like SET NX
-DELETE FROM seen OUTPUT deleted.[key] WHERE [key] = 'order:1';
-```
-
-Encryption is on by default, as drivers expect, including "login-only" and
-TDS 8 strict. Without `KURWA_MSSQL_TLS_CERT` / `KURWA_MSSQL_TLS_KEY`, a
-self-signed certificate is made at start, as SQL Server does, so clients need
-`TrustServerCertificate=yes` (`sqlcmd -C`); strict encryption needs a
-certificate the client trusts. SQL Server authentication with `auth_token`
-as the password; Windows authentication is refused. Parameters arrive as
-`sp_executesql` / `sp_prepare` / `sp_execute` RPCs and are answered as such.
-`test/drivers/` has pymssql/pyodbc and tedious checks.
-
-### SQL Server Management Studio
-
-SSMS connects (SQL Server authentication, Encrypt: Mandatory with Trust server
-certificate) and its Object Explorer lists the databases - `kurwadb` beside
-the system ones - and, in `kurwadb`, every set as a table and every schema.
-SMO's catalog queries are answered from answers recorded against a real SQL
-Server (`priv/mssql/ssms.json`), with the exact column types it sent and rows
-made from kurwadb's own sets and schemas; the server reports the recorded
-engine and version, because SMO picks its queries by version. Recording more
-of SSMS is three scripts in `deploy/`: `tds_record.py` sits between SSMS and a
-real server, `ssms_fixture.py` turns the session into answers, and
-`tds_replay.py` replays it against kurwadb and compares every column type.
-
-### Stored procedures
-
-Procedures are `.sql` files in `KURWA_PROCEDURES_DIR`, read when the node
-starts - a definition is a value, and this store keeps keys, so they are
-deployed with the node rather than created with `CREATE PROCEDURE` over the
-wire. [`examples/procedures/tokens.sql`](examples/procedures/tokens.sql):
-
-```sql
-CREATE OR ALTER PROCEDURE dbo.consume @token NVARCHAR(200), @taken BIT OUTPUT AS
-BEGIN
-    SET NOCOUNT ON;
-    IF NOT EXISTS (SELECT 1 FROM tokens WHERE [key] = @token)
-        INSERT INTO tokens VALUES (@token);          -- one atomic add_new
-    SET @taken = @@ROWCOUNT;
-    IF @taken = 0 RETURN 1;
-    RETURN 0;
-END
-```
-
-```sql
-DECLARE @t BIT, @rc INT;
-EXEC @rc = dbo.consume N'order:1', @t OUTPUT;   -- @t = 1, @rc = 0; the second time 0 and 1
-```
-
-Drivers call them by name too (ODBC `{call ...}`, tedious `callProcedure`).
-The language is a T-SQL subset: parameters with defaults and OUTPUT, `DECLARE`,
-`SET`, `IF`/`ELSE`, `BEGIN ... END`, conditions with comparisons, `AND`/`OR`/`NOT`,
-`IS NULL`, `IN` and `EXISTS`, `RETURN`, `THROW`, `RAISERROR`, `PRINT`, nested
-`EXEC` up to 32 deep, and the statements a set answers. `WHILE`, cursors,
-`TRY/CATCH`, `CASE` and table variables are refused by name. A broken file
-stops the node from starting; `/info` shows a hash of what each node loaded, so
-nodes with different files are visible.
-
 ## Configuration
 
 Every setting has a default, so the app boots with no config at all. Environment
@@ -497,16 +309,8 @@ variables are read at boot (`config/runtime.exs`).
 | `cache` | | `false` | extractor cache; trades linearizable reads for bounded staleness |
 | `http_port` | `KURWA_HTTP_PORT` | 4040 | |
 | `start_9p` `ninep_port` | `KURWA_9P` `KURWA_9P_PORT` | `false`, 564 | |
-| `start_pg` `pg_port` | `KURWA_PG` `KURWA_PG_PORT` | `false`, 5432 | the PostgreSQL wire protocol |
-| `pg_auth` | `KURWA_PG_AUTH` | `:scram` | `:scram`, `:md5` or `:password`, when `auth_token` is set |
-| `pg_tls` | `KURWA_PG_TLS_CERT` `KURWA_PG_TLS_KEY` | none | `:ssl` server options; with them, SSLRequest is accepted |
 | `start_resp` `resp_port` | `KURWA_RESP` `KURWA_RESP_PORT` | `false`, 6379 | the Redis protocol |
-| `start_mysql` `mysql_port` | `KURWA_MYSQL` `KURWA_MYSQL_PORT` | `false`, 3306 | the MySQL protocol |
-| `start_mongo` `mongo_port` | `KURWA_MONGO` `KURWA_MONGO_PORT` | `false`, 27017 | the MongoDB protocol |
-| `start_mssql` `mssql_port` | `KURWA_MSSQL` `KURWA_MSSQL_PORT` | `false`, 1433 | the SQL Server protocol (TDS) |
-| `mssql_tls` | `KURWA_MSSQL_TLS_CERT` `KURWA_MSSQL_TLS_KEY` | self-signed | `:ssl` server options for TDS |
-| `procedures_dir` | `KURWA_PROCEDURES_DIR` | none | `.sql` files of stored procedures, read at start |
-| `auth_token` | `KURWA_AUTH_TOKEN` | none | bearer token for HTTP, the password for PostgreSQL, MySQL, SQL Server, MongoDB and Redis `AUTH` |
+| `auth_token` | `KURWA_AUTH_TOKEN` | none | bearer token for HTTP, the password for Redis `AUTH` |
 
 `r + w > n` is what gives you read-your-writes on a key. Weaker settings are
 allowed and logged as a warning, because it is a real durability decision.
@@ -539,14 +343,7 @@ Kurwa.Store.Lsm       memtable plus sorted tables on disk, ~3 B of RAM per key
 Kurwa.Native          the little that is Rust: Bloom membership
 Kurwa.Gateway         HTTP
 Kurwa.NineP           9P2000
-Kurwa.Pg              the PostgreSQL wire protocol, and enough pg_catalog for psql
-Kurwa.Sql             the SQL a set understands, shared by any SQL frontend
 Kurwa.Resp            the Redis protocol, RESP2 and RESP3
-Kurwa.Mysql           the MySQL protocol, text and binary result sets
-Kurwa.Mongo           the MongoDB protocol: OP_MSG, BSON, answering as a mongos
-Kurwa.Mssql           the SQL Server protocol, TDS 7.4 and 8, with TLS inside PRELOGIN
-Kurwa.Procedures      stored procedures, loaded from .sql files
-Kurwa.Sql.Procedural  the T-SQL subset they and batches run in
 ```
 
 [ARCHITECTURE.md](ARCHITECTURE.md) has the reasoning, the measured failure
@@ -580,8 +377,7 @@ bench/http.sh
 
 ## Clients
 
-kurwadb speaks the PostgreSQL, MySQL, SQL Server, MongoDB and Redis wire
-protocols, so their drivers work. Its own clients add what a generic driver
+kurwadb speaks the Redis protocol, so Redis drivers work. Its own clients add what a generic driver
 cannot: they learn every node from one (`KURWA.NODES` over RESP), rebuild the
 ring (`KURWA.RING`) to send each key straight to one of its replicas, and
 move off a node that fails. Since the server reads from r replicas rather

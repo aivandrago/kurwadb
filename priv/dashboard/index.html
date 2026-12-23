@@ -8,7 +8,7 @@
 :root {
   --bg: #0b0e14; --panel: #121722; --panel2: #171d2b; --line: #263042;
   --text: #e6e9ef; --muted: #8a93a6; --accent: #7cc4ff; --ok: #4ade80; --warn: #fbbf24; --bad: #f87171;
-  --http: #60a5fa; --pg: #38bdf8; --resp: #f87171; --mysql: #fb923c; --mongo: #4ade80; --mssql: #c084fc; --ninep: #94a3b8;
+  --http: #60a5fa; --resp: #f87171; --ninep: #94a3b8;
   --replica: #facc15; --shard: #2dd4bf;
 }
 @media (prefers-color-scheme: light) {
@@ -93,11 +93,7 @@ td.app { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
     <canvas id="topology"></canvas>
     <div class="legend">
       <span><i style="background:var(--http)"></i>HTTP</span>
-      <span><i style="background:var(--pg)"></i>PostgreSQL</span>
       <span><i style="background:var(--resp)"></i>Redis</span>
-      <span><i style="background:var(--mysql)"></i>MySQL</span>
-      <span><i style="background:var(--mongo)"></i>MongoDB</span>
-      <span><i style="background:var(--mssql)"></i>SQL Server</span>
       <span><i style="background:var(--replica)"></i>replica requests between nodes</span>
       <span>── open connection · ┄ requests without one (HTTP)</span>
       <span><i style="background:var(--shard)"></i>shard reads / writes</span>
@@ -124,8 +120,8 @@ td.app { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
 </main>
 <script>
 "use strict";
-const PROTO = ["http", "pg", "resp", "mysql", "mongo", "mssql", "ninep"];
-const LABEL = { http: "HTTP", pg: "PostgreSQL", resp: "Redis", mysql: "MySQL", mongo: "MongoDB", mssql: "SQL Server", ninep: "9P" };
+const PROTO = ["http", "resp", "ninep"];
+const LABEL = { http: "HTTP", resp: "Redis", ninep: "9P" };
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const fmt = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? (n / 1e3).toFixed(1) + "k" : (Math.round(n * 10) / 10).toString();
 const bytes = (n) => n >= 1 << 30 ? (n / (1 << 30)).toFixed(2) + " GB" : (n / (1 << 20)).toFixed(0) + " MB";
@@ -149,13 +145,12 @@ class DemoCluster {
   constructor() {
     this.names = ["kurwadb@node1", "kurwadb@node2", "kurwadb@node3"];
     this.ports = {
-      http: [4040, [24040, 24041, 24042]], pg: [5432, [25432, 25433, 25434]], resp: [6379, [26379, 26380, 26381]],
-      mysql: [3306, [23306, 23307, 23308]], mongo: [27017, [27117, 27118, 27119]], mssql: [1433, [1433, 21434, 21435]],
+      http: [4040, [24040, 24041, 24042]], resp: [6379, [26379, 26380, 26381]],
     };
     // share of all traffic per protocol, and how each protocol's clients sit on the nodes
-    this.share = { resp: 0.44, pg: 0.19, http: 0.15, mongo: 0.09, mssql: 0.08, mysql: 0.05 };
-    this.spread = { resp: [1, 1, 1], pg: [1.8, 0.6, 0.6], http: [1, 1, 1], mongo: [0.7, 0.7, 1.6], mssql: [0.4, 2.2, 0.4], mysql: [1.4, 1, 0.6] };
-    this.latency = { resp: 0.11, pg: 0.36, http: 0.85, mongo: 0.31, mssql: 0.44, mysql: 0.29 };
+    this.share = { resp: 0.75, http: 0.25 };
+    this.spread = { resp: [1, 1, 1], http: [1, 1, 1] };
+    this.latency = { resp: 0.11, http: 0.85 };
     this.t = 0;
     this.walk = {};
     const start = Date.now() / 1000;
@@ -165,14 +160,8 @@ class DemoCluster {
     }));
     const c = (frontend, home, app, user, n, weight) => Array.from({ length: n }, (_, k) => ({ frontend, home, app: typeof app === "function" ? app(k) : app, user, weight, requests: Math.floor(Math.random() * 40000), port: 40000 + Math.floor(Math.random() * 20000), on: home, since: start - 3600 * (2 + Math.random() * 20) }));
     this.clients = [
-      ...c("pg", 0, (k) => ["DBeaver 26.2.2 - Main <postgres>", "DBeaver 26.2.2 - Metadata <postgres>", "DBeaver 26.2.2 - SQLEditor <Script.sql>"][k], "postgres", 3, 0.002),
-      ...[0, 1, 2].flatMap((h) => c("pg", h, "billing-api", "billing", 3, 1)),
-      ...c("mssql", 1, (k) => k ? "Microsoft SQL Server Management Studio - Query" : "Microsoft SQL Server Management Studio", "sa", 2, 0.004),
-      ...[0, 1, 2].flatMap((h) => c("mssql", h, "Core Microsoft SqlClient Data Provider", "ledger", 2, 1)),
       ...[0, 1, 2].flatMap((h) => c("resp", h, "orders-service", "default", 4, 1)),
       ...[0, 1, 2].flatMap((h) => c("resp", h, "kurwadb-js/0.1.0", "default", 2, 0.8)),
-      ...c("mongo", 2, "pymongo 4.10.1", "events", 2, 1), ...c("mongo", 0, "pymongo 4.10.1", "events", 1, 1),
-      ...c("mysql", 0, "mysql-connector-python", "reports", 2, 1), ...c("mysql", 1, "mysql-connector-python", "reports", 1, 1),
     ];
     for (let k = 0; k < 120; k++) this.tick(true);
   }
@@ -386,7 +375,6 @@ function code(text) {
 function renderHelp() {
   const auth = state.auth || {};
   const pw = auth.password || (auth.required ? "<password>" : "any");
-  const first = (p) => endpoints(p)[0] || { host: location.hostname, port: "?" };
   const section = (proto, intro, examples) => {
     const eps = endpoints(proto);
     if (!eps.length) return "";
@@ -395,29 +383,14 @@ function renderHelp() {
       <div class="addrs">${eps.map((x) => `<span>${esc(short(x.node))} → ${esc(x.host)}:${esc(x.port)}</span>`).join("")}</div>
       ${examples(e.host, e.port).map(code).join("")}</div>`;
   };
-  const pg = first("pg");
   document.getElementById("help-body").innerHTML = `
     ${demo ? `<p class="note"><b>These addresses are simulated.</b> Run <code>deploy/</code> from the repository to get a real cluster, then this panel shows its addresses.</p>` : ""}
     <p class="note">Any node serves any request: pick any address below, or spread clients over all of them.
-    One password for every protocol, <b>any user name</b>. Database <code>kurwadb</code>.
-    A table is a set with one column, <code>key text</code>; <code>CREATE SCHEMA s</code> then <code>s.t</code> is the set <code>s.t</code>.
+    One password for HTTP and the Redis protocol.
     ${auth.password ? "" : auth.required ? "The password is not shown here (KURWA_DASHBOARD_SHOW_PASSWORD=1 shows it): it is KURWA_AUTH_TOKEN in deploy/.env." : "No password is set: any password works."}</p>
-    ${section("pg", "psql, DBeaver, DataGrip, any PostgreSQL driver. SCRAM-SHA-256.", (h, p) => [
-      `psql "host=${h} port=${p} dbname=kurwadb user=kurwa password=${pw}"`,
-      `postgresql://kurwa:${encodeURIComponent(pw)}@${h}:${p}/kurwadb`,
-      `jdbc:postgresql://${h}:${p}/kurwadb   (user: any, password: ${pw})`])}
-    ${section("mssql", "SSMS, sqlcmd, ODBC/JDBC/tedious. SQL Server Authentication; the certificate is self-signed, so trust it.", (h, p) => [
-      `Server name: ${h},${p}   Authentication: SQL Server   Login: sa   Password: ${pw}   Encrypt: Mandatory, Trust server certificate`,
-      `sqlcmd -S ${h},${p} -U sa -P '${pw}' -C -d kurwadb`,
-      `Server=${h},${p};Database=kurwadb;User Id=sa;Password=${pw};Encrypt=True;TrustServerCertificate=True`])}
-    ${section("mysql", "mysql, MariaDB clients, Workbench, any MySQL driver.", (h, p) => [
-      `mysql -h ${h} -P ${p} -u kurwa -p'${pw}' kurwadb`,
-      `mysql://kurwa:${encodeURIComponent(pw)}@${h}:${p}/kurwadb`])}
     ${section("resp", "redis-cli and Redis clients: SET/SETNX/EXISTS/DEL, SADD/SISMEMBER/SREM on sets.", (h, p) => [
       `redis-cli -h ${h} -p ${p} -a '${pw}'`,
       `redis://:${encodeURIComponent(pw)}@${h}:${p}`])}
-    ${section("mongo", "mongosh, Compass, any MongoDB driver: a collection is a set, _id is the key.", (h, p) => [
-      `mongosh "mongodb://kurwa:${encodeURIComponent(pw)}@${h}:${p}/kurwadb?authSource=admin&authMechanism=SCRAM-SHA-256&directConnection=true"`])}
     ${section("http", "The HTTP API. This dashboard is on every node at /dashboard.", (h, p) => [
       `curl -X PUT -H "Authorization: Bearer ${pw}" http://${h}:${p}/k/order:1`,
       `curl -i -H "Authorization: Bearer ${pw}" http://${h}:${p}/k/order:1     # 200 member, 404 not`,

@@ -1,6 +1,6 @@
 # ADR 0002: Valued sets — small, listable, replicated records
 
-* **Status:** superseded by [ADR 0004](0004-kurwadb-for-dop.md) (2026-12-20). The clustered valued sets are not built: devops-operator gets typed records in an embedded store instead. Kept for its measurements (§9.1).
+* **Status:** superseded by [ADR 0004](0004-kurwadb-for-dop.md) (2026-12-20). The clustered valued sets are not built: devops-operator gets typed records in an embedded store instead. Kept for its measurements (§9.1). The PostgreSQL, MySQL, MongoDB and SQL Server frontends it extends (§6.3, steps 7 and 9) were removed by [ADR 0018](0018-remove-sql-and-mongo-frontends.md) (2026-12-23).
 * **Date:** 2026-12-04
 * **Supersedes:** nothing. ADR 0001 stays in force for every set that is not a valued set.
 * **Driver:** devops-operator (dop) wants to run on kurwadb alone, without PostgreSQL.

@@ -125,7 +125,8 @@ true.
 ## What we deliberately do not do
 
 * **No multi-protocol frontends.** PostgreSQL, MySQL, MongoDB, SQL Server, Redis and 9P frontends were dropped for dop
-  (ADR 0004, 2026-12-20). The cluster speaks one internal protocol through the binding (ADR 0016 §5.2).
+  (ADR 0004, 2026-12-20); the PostgreSQL, MySQL, MongoDB and SQL Server ones are removed from the code (ADR 0018,
+  2026-12-23). The cluster speaks one internal protocol through the binding (ADR 0016 §5.2).
 * **No large-scale vector search.** HNSW only beyond N (ADR 0009); no product quantization, no GPU, no billions.
 * **No model calls inside the engine** for memory extraction, summarisation or re-ranking; the only model in the
   engine is the static embedding model (≈ 6 µs a text).

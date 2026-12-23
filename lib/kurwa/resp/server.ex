@@ -5,8 +5,7 @@ defmodule Kurwa.Resp.Server do
 
   Requests are answered strictly in order, as Redis does, and a pipeline costs
   one write: replies are collected while the input in hand is handled and sent
-  together, the same thing that doubled the PostgreSQL frontend's prepared
-  statement rate. What the commands mean is `Kurwa.Resp.Commands`.
+  together, which roughly doubles the rate of small pipelined requests. What the commands mean is `Kurwa.Resp.Commands`.
 
   A client frontend only; nodes replicate over Erlang distribution.
   """
