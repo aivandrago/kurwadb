@@ -90,6 +90,10 @@ impl Index {
         self.slot.len()
     }
 
+    pub fn contains(&self, id: u64) -> bool {
+        self.slot.contains_key(&id)
+    }
+
     fn term_id(&mut self, t: String) -> u32 {
         if let Some(&i) = self.vocab.get(&t) {
             return i;

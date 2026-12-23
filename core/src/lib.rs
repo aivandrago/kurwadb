@@ -18,8 +18,14 @@ pub mod embed;
 pub mod enc;
 pub mod log;
 pub mod readonly;
+pub mod schema;
+pub mod sealed;
 pub mod text;
+pub mod txn;
 pub mod vector;
+
+pub use schema::{Index, Ring, Schema, Unique};
+pub use txn::{Cond, FailKind, TxnFail, TxnId, TxnOp, TxnOut, TxnResult};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
@@ -40,6 +46,8 @@ pub enum Error {
     Corrupt(String),
     Invalid(String),
     Locked(String),
+    /// A unique key is taken (a plain write; a transaction answers `ok: false` instead).
+    Conflict(String),
     /// An earlier write failed: nothing is written until the store is opened again.
     Poisoned(String),
     Closed,
@@ -58,6 +66,7 @@ impl std::fmt::Display for Error {
             Error::Corrupt(s) => write!(f, "damaged store: {s}"),
             Error::Invalid(s) => write!(f, "{s}"),
             Error::Locked(s) => write!(f, "{s}"),
+            Error::Conflict(s) => write!(f, "{s}"),
             Error::Poisoned(s) => write!(f, "the store refuses writes after an earlier I/O error ({s}); open it again"),
             Error::Closed => write!(f, "the store is closed"),
         }
@@ -87,6 +96,9 @@ pub struct DocIn {
     pub embed: bool,
     /// Index the text but do not keep it (the caller keeps it elsewhere): saves its memory; `get` returns no text.
     pub index_only: bool,
+    /// ms since the epoch after which the record is gone (invisible to every read, removed at the next compaction);
+    /// 0: the collection schema's `ttl_ms` from now, if it has one, else never.
+    pub expires_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +107,10 @@ pub struct Doc {
     pub body: Vec<u8>,
     pub fields: Vec<(String, Val)>,
     pub text: Vec<(f32, String)>,
+    /// The write sequence (`Stats::lsn`) of the write that last put this record: compare-and-set in `txn`.
+    pub version: u64,
+    /// ms since the epoch after which the record is gone; 0: never.
+    pub expires_at: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +198,10 @@ pub struct Stats {
     pub generation: u64,
     /// Bytes cut off torn tails when the store was opened.
     pub recovered_cut: u64,
+    /// The write sequence: one more for every logged write (a frame). Record versions are values of it.
+    pub lsn: u64,
+    /// The store has used a phase-3 feature (transactions…) and writes the snapshot format that keeps versions.
+    pub v3: bool,
 }
 
 // ------------------------------------------------------------------------------------------------ state
@@ -192,6 +212,28 @@ struct Coll {
     idx: BTreeSet<(String, Val, u64)>,
     fts: text::Index,
     vec: vector::Flat,
+    /// The unique indexes of the collection's schema (key → record id), in the order of `Schema::unique`.
+    uniq: Vec<HashMap<Vec<Val>, u64>>,
+    /// The composite indexes of the schema, in the order of `Schema::indexes`.
+    comp: Vec<BTreeSet<(Vec<Val>, u64)>>,
+    /// The ring of the schema: (group, id).
+    ring: BTreeSet<(Vec<Val>, u64)>,
+    /// The records that expire: (expires_at, id).
+    ttl: BTreeSet<(i64, u64)>,
+}
+
+impl Coll {
+    fn alive(&self, id: u64, now: i64) -> bool {
+        self.docs.get(&id).is_some_and(|d| d.expires_at == 0 || d.expires_at > now)
+    }
+    /// How many records have expired (and wait for a compaction).
+    fn expired(&self, now: i64) -> usize {
+        if self.ttl.is_empty() {
+            0
+        } else {
+            self.ttl.range(..=(now, u64::MAX)).count()
+        }
+    }
 }
 
 /// Filters prepared for one query: value lists as hash sets.
@@ -234,7 +276,21 @@ enum Op {
     CacheSet { key: String, val: Vec<u8>, exp: i64 },
     CacheDel { key: String },
     CounterSet { name: String, value: i64, exp: i64 },
+    /// A chain row written by a transaction: logged here first, then appended to its chain file (and appended again
+    /// on open if a crash came between the two).
+    ChainRow { stream: String, row: chain::Row },
+    /// The store uses the phase-3 format from this frame on (snapshots keep record versions).
+    Format { v: u32 },
+    /// A collection's schema is set (None: removed).
+    SchemaSet { coll: String, schema: Option<schema::Schema> },
+    /// A sequence has issued every value up to `value` (it never goes back).
+    SeqSet { name: String, value: u64 },
+    /// A migration ran (in the same frame as its writes).
+    Migrated { name: String, version: u32, at: i64 },
 }
+
+/// The snapshot and frame format a store writes once it has used a phase-3 feature.
+const FORMAT_V3: u32 = 3;
 
 fn put_val(w: &mut W, v: &Val) {
     match v {
@@ -260,7 +316,8 @@ fn encode_ops(ops: &[Op]) -> Vec<u8> {
     for op in ops {
         match op {
             Op::Put { coll, doc, index, vector } => {
-                w.u8(1).str(coll).u64(doc.id).bytes(&doc.body).uv(doc.fields.len() as u64);
+                // tag 9: the same with the record's expiry at the end (only an expiring record needs it)
+                w.u8(if doc.expires_at != 0 { 9 } else { 1 }).str(coll).u64(doc.id).bytes(&doc.body).uv(doc.fields.len() as u64);
                 for (n, v) in &doc.fields {
                     w.str(n);
                     put_val(&mut w, v);
@@ -281,6 +338,9 @@ fn encode_ops(ops: &[Op]) -> Vec<u8> {
                         }
                     }
                 }
+                if doc.expires_at != 0 {
+                    w.i64(doc.expires_at);
+                }
             }
             Op::Del { coll, id } => {
                 w.u8(2).str(coll).u64(*id);
@@ -297,6 +357,30 @@ fn encode_ops(ops: &[Op]) -> Vec<u8> {
             Op::CounterSet { name, value, exp } => {
                 w.u8(6).str(name).i64(*value).i64(*exp);
             }
+            Op::ChainRow { stream, row } => {
+                w.u8(7).str(stream).bytes(&chain::encode(row));
+            }
+            Op::Format { v } => {
+                w.u8(15).uv(*v as u64);
+            }
+            Op::SeqSet { name, value } => {
+                w.u8(10).str(name).u64(*value);
+            }
+            Op::Migrated { name, version, at } => {
+                w.u8(11).str(name).uv(*version as u64).i64(*at);
+            }
+            Op::SchemaSet { coll, schema: sc } => {
+                w.u8(8).str(coll);
+                match sc {
+                    None => {
+                        w.u8(0);
+                    }
+                    Some(x) => {
+                        w.u8(1);
+                        schema::encode(x, &mut w);
+                    }
+                }
+            }
         }
     }
     w.0
@@ -308,7 +392,7 @@ fn decode_ops(b: &[u8]) -> Result<Vec<Op>, Error> {
     let mut ops = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
         ops.push(match r.u8()? {
-            1 => {
+            t @ (1 | 9) => {
                 let coll = r.str()?;
                 let id = r.u64()?;
                 let body = r.bytes()?.to_vec();
@@ -337,13 +421,33 @@ fn decode_ops(b: &[u8]) -> Result<Vec<Op>, Error> {
                     }
                     _ => return Err(Error::Corrupt("bad vector tag".into())),
                 };
-                Op::Put { coll, doc: Doc { id, body, fields, text: if stored { text.clone() } else { vec![] } }, index: text, vector }
+                let expires_at = if t == 9 { r.i64()? } else { 0 };
+                Op::Put { coll, doc: Doc { id, body, fields, text: if stored { text.clone() } else { vec![] }, version: 0, expires_at }, index: text, vector }
             }
             2 => Op::Del { coll: r.str()?, id: r.u64()? },
             3 => Op::Drop { coll: r.str()? },
             4 => Op::CacheSet { key: r.str()?, val: r.bytes()?.to_vec(), exp: r.i64()? },
             5 => Op::CacheDel { key: r.str()? },
             6 => Op::CounterSet { name: r.str()?, value: r.i64()?, exp: r.i64()? },
+            8 => {
+                let coll = r.str()?;
+                let sc = match r.u8()? {
+                    0 => None,
+                    1 => Some(schema::decode(&mut r)?),
+                    _ => return Err(Error::Corrupt("bad schema tag".into())),
+                };
+                Op::SchemaSet { coll, schema: sc }
+            }
+            10 => Op::SeqSet { name: r.str()?, value: r.u64()? },
+            11 => Op::Migrated { name: r.str()?, version: r.uv()? as u32, at: r.i64()? },
+            7 => Op::ChainRow { stream: r.str()?, row: chain::decode(r.bytes()?)? },
+            15 => {
+                let v = r.uv()?;
+                if v as u32 != FORMAT_V3 {
+                    return Err(Error::Corrupt(format!("format {v} is newer than this build reads")));
+                }
+                Op::Format { v: v as u32 }
+            }
             t => return Err(Error::Corrupt(format!("unknown operation {t}"))),
         });
     }
@@ -362,6 +466,12 @@ struct Inner {
     cache: BTreeMap<String, (Vec<u8>, i64)>,
     counters: HashMap<String, Counter>,
     chains: HashMap<String, chain::Chain>,
+    /// Schemas by collection (kept when a collection's records are dropped).
+    schemas: HashMap<String, schema::Schema>,
+    /// Sequences: the last value each has issued.
+    seqs: BTreeMap<String, u64>,
+    /// Migrations that ran: name → (version, when).
+    migrations: BTreeMap<String, (u32, i64)>,
     analyzer: text::Analyzer,
     #[cfg(feature = "embed")]
     embedder: Option<embed::Embedder>,
@@ -372,17 +482,62 @@ struct Inner {
     lock: Option<std::fs::File>,
     /// Opened by `Store::open_read_only`: every write is refused and no file is created or changed.
     read_only: bool,
+    /// The write sequence (see `Stats::lsn`).
+    lsn: u64,
+    /// A phase-3 feature was used: snapshots are written as `KWS3` (with versions), never as `KWS2` again.
+    v3: bool,
 }
 
 impl Inner {
     fn apply(&mut self, op: Op) {
         match op {
             Op::Put { coll, mut doc, index, vector } => {
+                let sc = self.schemas.get(&coll);
                 let c = self.colls.entry(coll).or_default();
+                if let Some(sc) = sc {
+                    if c.uniq.len() != sc.unique.len() || c.comp.len() != sc.indexes.len() {
+                        c.uniq = schema::build_unique(sc, &c.docs);
+                        c.comp = schema::build_indexes(sc, &c.docs);
+                        c.ring = schema::build_ring(sc, &c.docs);
+                    }
+                    let old = c.docs.get(&doc.id).map(|d| d.fields.clone());
+                    if let Some(r) = &sc.keep_last {
+                        if let Some(k) = old.as_ref().and_then(|f| schema::ring_key(f, r)) {
+                            c.ring.remove(&(k, doc.id));
+                        }
+                        if let Some(k) = schema::ring_key(&doc.fields, r) {
+                            c.ring.insert((k, doc.id));
+                        }
+                    }
+                    for (x, set) in sc.indexes.iter().zip(c.comp.iter_mut()) {
+                        if let Some(k) = old.as_ref().and_then(|f| schema::index_key(f, x)) {
+                            set.remove(&(k, doc.id));
+                        }
+                        if let Some(k) = schema::index_key(&doc.fields, x) {
+                            set.insert((k, doc.id));
+                        }
+                    }
+                    for (u, m) in sc.unique.iter().zip(c.uniq.iter_mut()) {
+                        if let Some(k) = old.as_ref().and_then(|f| schema::key_of(f, u).ok().flatten()) {
+                            if m.get(&k) == Some(&doc.id) {
+                                m.remove(&k);
+                            }
+                        }
+                        if let Ok(Some(k)) = schema::key_of(&doc.fields, u) {
+                            m.insert(k, doc.id);
+                        }
+                    }
+                }
                 if let Some(old) = c.docs.remove(&doc.id) {
+                    if old.expires_at != 0 {
+                        c.ttl.remove(&(old.expires_at, doc.id));
+                    }
                     for (n, v) in old.fields {
                         c.idx.remove(&(n, v, doc.id));
                     }
+                }
+                if doc.expires_at != 0 {
+                    c.ttl.insert((doc.expires_at, doc.id));
                 }
                 for (n, v) in &doc.fields {
                     c.idx.insert((n.clone(), v.clone(), doc.id));
@@ -394,6 +549,7 @@ impl Inner {
                 }
                 doc.fields.shrink_to_fit();
                 doc.body.shrink_to_fit();
+                doc.version = self.lsn;
                 match vector {
                     Some(v) => {
                         if c.vec.put(doc.id, &v).is_err() {
@@ -405,8 +561,29 @@ impl Inner {
                 c.docs.insert(doc.id, doc);
             }
             Op::Del { coll, id } => {
+                let sc = self.schemas.get(&coll);
                 if let Some(c) = self.colls.get_mut(&coll) {
+                    if let (Some(sc), Some(d)) = (sc, c.docs.get(&id)) {
+                        if let Some(k) = sc.keep_last.as_ref().and_then(|r| schema::ring_key(&d.fields, r)) {
+                            c.ring.remove(&(k, id));
+                        }
+                        for (x, set) in sc.indexes.iter().zip(c.comp.iter_mut()) {
+                            if let Some(k) = schema::index_key(&d.fields, x) {
+                                set.remove(&(k, id));
+                            }
+                        }
+                        for (u, m) in sc.unique.iter().zip(c.uniq.iter_mut()) {
+                            if let Ok(Some(k)) = schema::key_of(&d.fields, u) {
+                                if m.get(&k) == Some(&id) {
+                                    m.remove(&k);
+                                }
+                            }
+                        }
+                    }
                     if let Some(old) = c.docs.remove(&id) {
+                        if old.expires_at != 0 {
+                            c.ttl.remove(&(old.expires_at, id));
+                        }
                         for (n, v) in old.fields {
                             c.idx.remove(&(n, v, id));
                         }
@@ -427,6 +604,64 @@ impl Inner {
             Op::CounterSet { name, value, exp } => {
                 self.counters.insert(name, Counter { value, expires_at: exp });
             }
+            // chain files are written by `commit` (and by `redo_chain_rows` on open), not from memory
+            Op::ChainRow { .. } => {}
+            Op::Format { .. } => self.v3 = true,
+            Op::SeqSet { name, value } => {
+                let v = self.seqs.entry(name).or_insert(0);
+                *v = (*v).max(value);
+            }
+            Op::Migrated { name, version, at } => {
+                self.migrations.insert(name, (version, at));
+            }
+            Op::SchemaSet { coll, schema: sc } => {
+                let c = self.colls.entry(coll.clone()).or_default();
+                match sc {
+                    Some(sc) => {
+                        c.uniq = schema::build_unique(&sc, &c.docs);
+                        c.comp = schema::build_indexes(&sc, &c.docs);
+                        c.ring = schema::build_ring(&sc, &c.docs);
+                        self.schemas.insert(coll, sc);
+                    }
+                    None => {
+                        c.uniq.clear();
+                        c.comp.clear();
+                        c.ring.clear();
+                        self.schemas.remove(&coll);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remove expired records from memory (a compaction leaves them out of the snapshot this way).
+    fn purge_expired(&mut self, now: i64) {
+        let mut gone = Vec::new();
+        for (name, c) in &self.colls {
+            for (_, id) in c.ttl.range(..=(now, u64::MAX)) {
+                gone.push((name.clone(), *id));
+            }
+        }
+        for (coll, id) in gone {
+            self.apply(Op::Del { coll, id });
+        }
+    }
+
+    /// Build the derived indexes of every collection that has a schema (after a snapshot is loaded).
+    fn rebuild_derived(&mut self) {
+        for (name, sc) in &self.schemas {
+            let c = self.colls.entry(name.clone()).or_default();
+            c.uniq = schema::build_unique(sc, &c.docs);
+            c.comp = schema::build_indexes(sc, &c.docs);
+            c.ring = schema::build_ring(sc, &c.docs);
+        }
+    }
+
+    /// Apply the operations of one logged frame: the write sequence moves on by one.
+    fn apply_frame(&mut self, ops: Vec<Op>) {
+        self.lsn += 1;
+        for op in ops {
+            self.apply(op);
         }
     }
 
@@ -444,6 +679,11 @@ impl Inner {
     }
 
     /// Log the operations as one frame, then apply them. `durable`: fsync before returning.
+    ///
+    /// The frame is the commit point. Chain rows in it are appended to their chain files after the frame is on disk
+    /// and before memory changes; a crash in between is repaired on open (`redo_chain_rows`), so after an open a
+    /// frame is there whole or not at all. An I/O error poisons the store: the outcome of that write is known only
+    /// after the store is opened again (all of it, or none).
     fn write(&mut self, ops: Vec<Op>, durable: bool) -> Result<bool, Error> {
         self.check()?;
         let frame = encode_ops(&ops);
@@ -452,7 +692,9 @@ impl Inner {
             self.poisoned = Some(e.to_string());
             return Err(e);
         }
-        let sync_now = durable || self.opts.durability == Durability::Always;
+        crash_point(1);
+        let has_rows = ops.iter().any(|o| matches!(o, Op::ChainRow { .. }));
+        let sync_now = durable || has_rows || self.opts.durability == Durability::Always;
         if sync_now {
             if let Err(e) = wal.sync() {
                 // the frame may or may not be on disk: the caller is told it failed and nothing more is written
@@ -460,9 +702,21 @@ impl Inner {
                 return Err(e);
             }
         }
-        for op in ops {
-            self.apply(op);
+        crash_point(2);
+        if has_rows {
+            for op in &ops {
+                if let Op::ChainRow { stream, row } = op {
+                    let r = self.chain(stream).and_then(|c| c.import(row.clone()));
+                    if let Err(e) = r {
+                        self.poisoned = Some(e.to_string());
+                        return Err(e);
+                    }
+                    crash_point(3);
+                }
+            }
         }
+        crash_point(4);
+        self.apply_frame(ops);
         let mut wake = false;
         if !sync_now {
             if let Durability::Group(_) = self.opts.durability {
@@ -490,8 +744,23 @@ impl Inner {
                 ops.push(Op::CounterSet { name: n.clone(), value: c.value, exp: c.expires_at });
             }
         }
+        for (n, v) in &self.seqs {
+            ops.push(Op::SeqSet { name: n.clone(), value: *v });
+        }
+        for (n, (version, at)) in &self.migrations {
+            ops.push(Op::Migrated { name: n.clone(), version: *version, at: *at });
+        }
+        let mut names: Vec<&String> = self.schemas.keys().collect();
+        names.sort();
+        for n in names {
+            ops.push(Op::SchemaSet { coll: n.clone(), schema: Some(self.schemas[n].clone()) });
+        }
+        let v3 = self.v3;
         let mut w = W::default();
-        w.raw(SNAP_MAGIC).u64(gen);
+        w.raw(if v3 { SNAP_MAGIC_V3 } else { SNAP_MAGIC }).u64(gen);
+        if v3 {
+            w.u64(self.lsn);
+        }
         w.bytes(&encode_ops(&ops));
         let mut names: Vec<&String> = self.colls.keys().collect();
         names.sort();
@@ -503,7 +772,11 @@ impl Inner {
             ids.sort();
             for id in ids {
                 let d = &c.docs[id];
-                w.u64(d.id).bytes(&d.body).uv(d.fields.len() as u64);
+                w.u64(d.id);
+                if v3 {
+                    w.uv(d.version).i64(d.expires_at);
+                }
+                w.bytes(&d.body).uv(d.fields.len() as u64);
                 for (n, v) in &d.fields {
                     w.str(n);
                     put_val(&mut w, v);
@@ -522,7 +795,8 @@ impl Inner {
     }
 
     fn load_snapshot(&mut self, b: &[u8], path: &Path) -> Result<(), Error> {
-        if b.len() < 16 || &b[0..4] != SNAP_MAGIC {
+        let v3 = b.len() >= 16 && &b[0..4] == SNAP_MAGIC_V3;
+        if b.len() < 16 || (&b[0..4] != SNAP_MAGIC && !v3) {
             return Err(Error::Corrupt(format!("{}: not a snapshot of this version", path.display())));
         }
         let (body, crc) = b.split_at(b.len() - 4);
@@ -531,6 +805,10 @@ impl Inner {
         }
         let mut r = R::new(&body[4..]);
         self.gen = r.u64()?;
+        if v3 {
+            self.lsn = r.u64()?;
+            self.v3 = true;
+        }
         for op in decode_ops(r.bytes()?)? {
             self.apply(op);
         }
@@ -542,6 +820,7 @@ impl Inner {
             c.docs.reserve(nd.min(1 << 24));
             for _ in 0..nd {
                 let id = r.u64()?;
+                let (version, expires_at) = if v3 { (r.uv()?, r.i64()?) } else { (0, 0) };
                 let body = r.bytes()?.to_vec();
                 let nf = r.uv()? as usize;
                 let mut fields = Vec::with_capacity(nf.min(1024));
@@ -557,7 +836,10 @@ impl Inner {
                     let wt = r.f32()?;
                     text.push((wt, r.str()?));
                 }
-                c.docs.insert(id, Doc { id, body, fields, text });
+                if expires_at != 0 {
+                    c.ttl.insert((expires_at, id));
+                }
+                c.docs.insert(id, Doc { id, body, fields, text, version, expires_at });
             }
             c.fts = text::Index::decode(&mut r)?;
             c.vec = vector::Flat::decode(&mut r)?;
@@ -566,6 +848,7 @@ impl Inner {
         if !r.done() {
             return Err(Error::Corrupt(format!("{}: trailing bytes", path.display())));
         }
+        self.rebuild_derived();
         Ok(())
     }
 
@@ -573,6 +856,7 @@ impl Inner {
     fn compact(&mut self) -> Result<(), Error> {
         self.check()?;
         let now = now_ms();
+        self.purge_expired(now);
         let gen = self.gen + 1;
         let snap = self.snapshot(gen, now);
         let res = (|| {
@@ -623,7 +907,58 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// The chain rows of the frames replayed on open: a row the chain file already has must be the same row (same
+    /// hash); the next one is appended (a crash came after its frame was on disk and before its chain file was
+    /// written); anything else is damage.
+    fn redo_chain_rows(&mut self, rows: Vec<(String, chain::Row)>) -> Result<(), Error> {
+        for (stream, row) in rows {
+            let c = self.chain(&stream)?;
+            if row.seq <= c.len() {
+                let have = c.read(row.seq, 1)?;
+                if have.first().map(|r| r.hash) != Some(row.hash) {
+                    return Err(Error::Corrupt(format!("chain {stream}: row {} differs from the row the log committed", row.seq)));
+                }
+            } else if row.seq == c.len() + 1 {
+                c.import(row)?;
+            } else {
+                return Err(Error::Corrupt(format!("chain {stream}: the log committed row {} but the chain ends at {}", row.seq, c.len())));
+            }
+        }
+        Ok(())
+    }
+}
+
+static CRASH_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tests only: SIGKILL this process when a write reaches `point` (1 frame appended, 2 frame synced, 3 after each chain
+/// row, 4 before memory changes) for the `nth` time (1-based). 0 turns it off.
+#[doc(hidden)]
+pub fn set_crash_point(point: u32, nth: u32) {
+    CRASH_AT.store(((point as u64) << 32) | nth as u64, Ordering::SeqCst);
+}
+
+#[inline]
+fn crash_point(point: u32) {
+    let v = CRASH_AT.load(Ordering::Relaxed);
+    if v == 0 || (v >> 32) as u32 != point {
+        return;
+    }
+    let left = (v & 0xffff_ffff) as u32;
+    if left <= 1 {
+        // Safety: a signal to this very process, as a power cut or an OOM kill would end it.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+        }
+    } else {
+        CRASH_AT.store(((point as u64) << 32) | (left - 1) as u64, Ordering::SeqCst);
+    }
+}
+
 const SNAP_MAGIC: &[u8; 4] = b"KWS2";
+/// The snapshot of a store that has used a phase-3 feature: also the write sequence and, per record, its version and
+/// expiry. A store that never used one keeps writing `KWS2`, byte for byte as before, so an older build still opens it.
+const SNAP_MAGIC_V3: &[u8; 4] = b"KWS3";
 /// On close, a log longer than this is folded into a snapshot.
 const CLOSE_COMPACT: u64 = 1 << 20;
 
@@ -678,8 +1013,20 @@ pub struct Store {
 fn lock_dir(dir: &Path) -> Result<std::fs::File, Error> {
     let p = dir.join("LOCK");
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).map_err(|e| Error::io(&p, e))?;
-    // Safety: flock on a file descriptor we own.
-    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    // A process that forks (to run a command) holds a copy of every descriptor until the child execs, the lock's
+    // too: a store closed and opened again in that moment would be refused. So a held lock is tried again for up to
+    // 200 ms before the open is refused; a store really open elsewhere is still refused, only a little later.
+    let mut r = -1;
+    for i in 0..20 {
+        // Safety: flock on a file descriptor we own.
+        r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EWOULDBLOCK) {
+            break;
+        }
+        if i < 19 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     if r != 0 {
         return Err(Error::Locked(format!("{}: another process has this store open (one process per directory)", dir.display())));
     }
@@ -700,6 +1047,9 @@ impl Store {
             cache: BTreeMap::new(),
             counters: HashMap::new(),
             chains: HashMap::new(),
+            schemas: HashMap::new(),
+            seqs: BTreeMap::new(),
+            migrations: BTreeMap::new(),
             analyzer: text::Analyzer::default(),
             #[cfg(feature = "embed")]
             embedder: None,
@@ -709,6 +1059,8 @@ impl Store {
             recovered_cut: 0,
             lock: Some(lock),
             read_only: false,
+            lsn: 0,
+            v3: false,
         };
         // snapshot
         let sp = dir.join("snapshot");
@@ -723,10 +1075,14 @@ impl Store {
             replay.push(decode_ops(b)?);
             Ok(())
         })?;
+        let mut rows = Vec::new();
         for ops in replay {
-            for op in ops {
-                inner.apply(op);
+            for op in &ops {
+                if let Op::ChainRow { stream, row } = op {
+                    rows.push((stream.clone(), row.clone()));
+                }
             }
+            inner.apply_frame(ops);
         }
         inner.recovered_cut = cut;
         trim();
@@ -741,6 +1097,7 @@ impl Store {
                 inner.chain(c)?;
             }
         }
+        inner.redo_chain_rows(rows)?;
         let sh = Arc::new(Shared { inner: Mutex::new(inner), cv: Condvar::new() });
         let flusher = match opts.durability {
             Durability::Group(ms) => {
@@ -772,53 +1129,167 @@ impl Store {
 
     /// Several records in one atomic write.
     pub fn put_many(&self, coll: &str, docs: Vec<(u64, DocIn)>) -> Result<(), Error> {
-        if coll.is_empty() {
-            return Err(Error::Invalid("a collection needs a name".into()));
-        }
-        let mut ops = Vec::with_capacity(docs.len());
-        {
-            let g = self.lock();
-            for (id, d) in docs {
-                let vector = match (d.vector, d.embed) {
-                    (Some(v), _) => Some(v),
-                    (None, true) => Some(g.embed_parts(&d.text)?),
-                    (None, false) => None,
-                };
-                if let Some(v) = &vector {
-                    if v.is_empty() || v.iter().any(|x| !x.is_finite()) {
-                        return Err(Error::Invalid("a vector of finite numbers".into()));
-                    }
-                    if let Some(c) = g.coll(coll) {
-                        if c.vec.len() > 0 && c.vec.dim != v.len() && !(c.vec.len() == 1 && c.vec.get(id).is_some()) {
-                            return Err(Error::Invalid(format!("a vector of {} numbers in a collection of {}", v.len(), c.vec.dim)));
-                        }
-                    }
-                }
-                let text = if d.index_only { vec![] } else { d.text.clone() };
-                ops.push(Op::Put { coll: coll.to_string(), doc: Doc { id, body: d.body, fields: d.fields, text }, index: d.text, vector });
-            }
-        }
-        self.write(ops, false)
+        let ops = docs.into_iter().map(|(id, doc)| TxnOp::Put { coll: coll.to_string(), id: TxnId::Id(id), doc }).collect();
+        let (r, wake) = self.lock().txn(ops, &[], txn::Mode::Plain)?;
+        self.woke(wake);
+        r.into_plain()
     }
 
     pub fn delete(&self, coll: &str, id: u64) -> Result<bool, Error> {
-        let had = self.lock().coll(coll).map_or(false, |c| c.docs.contains_key(&id));
-        if had {
-            self.write(vec![Op::Del { coll: coll.to_string(), id }], false)?;
+        let (r, wake) = self.lock().txn(vec![TxnOp::Delete { coll: coll.to_string(), id }], &[], txn::Mode::Plain)?;
+        self.woke(wake);
+        r.into_plain()?;
+        Ok(matches!(r.outs.first(), Some(TxnOut::Deleted(true))))
+    }
+
+    /// Several operations on records, counters and chains as **one logged frame**: applied all or nothing, durable
+    /// before it returns, and only when every condition holds against the state before it (see `txn`).
+    pub fn txn(&self, ops: Vec<TxnOp>, conds: &[Cond]) -> Result<TxnResult, Error> {
+        let (r, wake) = self.lock().txn(ops, conds, txn::Mode::Txn)?;
+        self.woke(wake);
+        Ok(r)
+    }
+
+    /// Set (or, with None, remove) a collection's schema: durable; refused with `Error::Conflict` when the records
+    /// already there break one of its unique keys.
+    pub fn schema_set(&self, coll: &str, schema: Option<Schema>) -> Result<(), Error> {
+        let r = self.txn(vec![TxnOp::Schema { coll: coll.to_string(), schema }], &[])?;
+        r.into_plain()
+    }
+
+    /// Take `n` (1 or more) new values of a sequence, durably: returns the first; they are `first..first + n`. Values
+    /// start at 1 and are never issued twice, also across crashes (as SQLite's AUTOINCREMENT).
+    pub fn seq_next(&self, name: &str, n: u64) -> Result<u64, Error> {
+        if n == 0 {
+            return Err(Error::Invalid("take 1 or more values of a sequence".into()));
         }
-        Ok(had)
+        let r = self.txn(vec![TxnOp::SeqNext { name: name.to_string(), n }], &[])?;
+        match r.outs.first() {
+            Some(TxnOut::Seq(v)) => Ok(*v),
+            _ => Err(Error::Invalid("no value".into())),
+        }
+    }
+
+    /// Run a migration **exactly once** for this store: if `name` has not run, `f` reads what it needs and returns the
+    /// operations and conditions of the migration; they are committed as one transaction together with the record
+    /// that `name` ran (and on the condition that it still has not). A crash before that commit leaves no trace, and
+    /// the next open runs it again; after it, never again. Returns whether it ran now. A migration whose own
+    /// conditions or limits do not hold is an error, and is not marked as run.
+    pub fn migrate<F>(&self, name: &str, version: u32, f: F) -> Result<bool, Error>
+    where
+        F: FnOnce(&Store) -> Result<(Vec<TxnOp>, Vec<Cond>), Error>,
+    {
+        if name.is_empty() {
+            return Err(Error::Invalid("a migration needs a name".into()));
+        }
+        if self.migration(name).is_some() {
+            return Ok(false);
+        }
+        let (mut ops, mut conds) = f(self)?;
+        ops.push(TxnOp::Migrated { name: name.to_string(), version });
+        conds.push(Cond::NotMigrated { name: name.to_string() });
+        let last = conds.len() - 1;
+        let r = self.txn(ops, &conds)?;
+        match r.failed {
+            None => Ok(true),
+            // another thread ran it meanwhile
+            Some(f) if f.kind == txn::FailKind::Cond && f.index == last => Ok(false),
+            Some(f) => Err(Error::Invalid(format!("migration {name} refused: {}", f.message))),
+        }
+    }
+
+    /// When a migration ran: (version, ms since the epoch).
+    pub fn migration(&self, name: &str) -> Option<(u32, i64)> {
+        self.lock().migrations.get(name).copied()
+    }
+
+    /// Every migration that ran, by name.
+    pub fn migrations(&self) -> Vec<(String, u32, i64)> {
+        self.lock().migrations.iter().map(|(n, (v, at))| (n.clone(), *v, *at)).collect()
+    }
+
+    /// The last value a sequence issued (0: none yet).
+    pub fn seq_last(&self, name: &str) -> u64 {
+        self.lock().seqs.get(name).copied().unwrap_or(0)
+    }
+
+    pub fn schema(&self, coll: &str) -> Option<Schema> {
+        self.lock().schemas.get(coll).cloned()
+    }
+
+    /// The live record that holds `key` under the unique key `name` of the collection's schema.
+    pub fn get_unique(&self, coll: &str, name: &str, key: &[Val]) -> Result<Option<Doc>, Error> {
+        let g = self.lock();
+        let ui = g.schemas.get(coll).and_then(|s| s.unique.iter().position(|u| u.name == name)).ok_or_else(|| Error::Invalid(format!("collection \"{coll}\" has no unique key \"{name}\"")))?;
+        let now = now_ms();
+        Ok(g.colls.get(coll).and_then(|c| c.uniq.get(ui)).and_then(|m| m.get(key)).and_then(|id| g.live(coll, *id, now)).cloned())
+    }
+
+    /// Ids by a composite index of the collection's schema: records whose first fields equal `prefix` and whose next
+    /// field is in `[lo, hi]` (both inclusive, `None` open), in index order (then by id), or reversed with `desc`.
+    /// E.g. index (ws, status, updated): `prefix [ws, "open"]`, `lo` a time, `desc`: the open items, newest first.
+    pub fn list_index(&self, coll: &str, index: &str, prefix: &[Val], lo: Option<Val>, hi: Option<Val>, limit: usize, desc: bool) -> Result<Vec<u64>, Error> {
+        let g = self.lock();
+        let sc = g.schemas.get(coll);
+        let xi = sc.and_then(|s| s.indexes.iter().position(|x| x.name == index)).ok_or_else(|| Error::Invalid(format!("collection \"{coll}\" has no index \"{index}\"")))?;
+        let width = sc.unwrap().indexes[xi].fields.len();
+        if prefix.len() > width || (prefix.len() == width && (lo.is_some() || hi.is_some())) {
+            return Err(Error::Invalid(format!("index \"{index}\" has {width} fields")));
+        }
+        if let (Some(l), Some(h)) = (&lo, &hi) {
+            if l > h {
+                return Ok(vec![]);
+            }
+        }
+        let Some(set) = g.colls.get(coll).and_then(|c| c.comp.get(xi)) else { return Ok(vec![]) };
+        let c = &g.colls[coll];
+        let with = |v: Val| {
+            let mut k = prefix.to_vec();
+            k.push(v);
+            k
+        };
+        let lo_b = match lo {
+            Some(v) => Bound::Included((with(v), 0)),
+            None => Bound::Included((prefix.to_vec(), 0)),
+        };
+        let hi_b = match (hi, prefix.last()) {
+            (Some(v), _) => Bound::Excluded((with(schema::succ(&v)), 0)),
+            (None, Some(last)) => {
+                let mut k = prefix[..prefix.len() - 1].to_vec();
+                k.push(schema::succ(last));
+                Bound::Excluded((k, 0))
+            }
+            (None, None) => Bound::Unbounded,
+        };
+        let now = now_ms();
+        let ttl = !c.ttl.is_empty();
+        let it = set.range((lo_b, hi_b)).map(|(_, id)| *id).filter(|id| !ttl || c.alive(*id, now));
+        Ok(if desc { it.rev().take(limit).collect() } else { it.take(limit).collect() })
+    }
+
+    /// The version of a record (`Doc::version`), if it is there.
+    pub fn version(&self, coll: &str, id: u64) -> Option<u64> {
+        self.lock().coll(coll).and_then(|c| c.docs.get(&id)).map(|d| d.version)
+    }
+
+    fn woke(&self, wake: bool) {
+        if wake {
+            self.sh.cv.notify_one();
+        }
     }
 
     pub fn drop_collection(&self, coll: &str) -> Result<(), Error> {
         self.write(vec![Op::Drop { coll: coll.to_string() }], false)
     }
 
+    /// A live record (not expired).
     pub fn get(&self, coll: &str, id: u64) -> Option<Doc> {
-        self.lock().coll(coll).and_then(|c| c.docs.get(&id).cloned())
+        self.lock().live(coll, id, now_ms()).cloned()
     }
 
+    /// Live records of a collection.
     pub fn count(&self, coll: &str) -> usize {
-        self.lock().coll(coll).map_or(0, |c| c.docs.len())
+        self.lock().coll(coll).map_or(0, |c| c.docs.len() - c.expired(now_ms()))
     }
 
     /// Ids by an indexed field: values in `[lo, hi]` (both inclusive; `None` is open), ordered by value then id.
@@ -835,7 +1306,9 @@ impl Store {
             // past every value of this field: the next field name
             None => Bound::Excluded((format!("{f}\u{0}"), Val::Int(i64::MIN), 0)),
         };
-        let it = c.idx.range((lo_b, hi_b)).map(|(_, _, id)| *id);
+        let now = now_ms();
+        let ttl = !c.ttl.is_empty();
+        let it = c.idx.range((lo_b, hi_b)).map(|(_, _, id)| *id).filter(|id| !ttl || c.alive(*id, now));
         if desc {
             it.rev().take(limit).collect()
         } else {
@@ -846,7 +1319,8 @@ impl Store {
     /// Every id of a collection, ascending.
     pub fn ids(&self, coll: &str) -> Vec<u64> {
         let g = self.lock();
-        let mut v: Vec<u64> = g.coll(coll).map(|c| c.docs.keys().copied().collect()).unwrap_or_default();
+        let now = now_ms();
+        let mut v: Vec<u64> = g.coll(coll).map(|c| c.docs.values().filter(|d| d.expires_at == 0 || d.expires_at > now).map(|d| d.id).collect()).unwrap_or_default();
         v.sort_unstable();
         v
     }
@@ -858,7 +1332,9 @@ impl Store {
             return Ok(vec![]);
         }
         let cf = Compiled::new(&q.filters);
-        let keep = |id: u64| cf.empty() || c.docs.get(&id).is_some_and(|d| cf.matches(d));
+        let now = now_ms();
+        let ttl = !c.ttl.is_empty();
+        let keep = |id: u64| (!ttl || c.alive(id, now)) && (cf.empty() || c.docs.get(&id).is_some_and(|d| cf.matches(d)));
         let text = q.text.as_deref().filter(|t| !t.trim().is_empty());
         let mut bm: Vec<(u64, f32)> = text.map(|t| c.fts.scores(&g.analyzer, t, &keep).into_iter().collect()).unwrap_or_default();
         bm.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -1094,6 +1570,8 @@ impl Store {
             chain_bytes: g.chains.values().map(|c| c.bytes()).sum(),
             generation: g.gen,
             recovered_cut: g.recovered_cut,
+            lsn: g.lsn,
+            v3: g.v3,
         }
     }
 

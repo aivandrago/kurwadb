@@ -103,13 +103,13 @@ pub fn row_hash(seq: u64, at: i64, task: Option<&str>, actor: &str, kind: &str, 
     Sha256::digest(canonical(seq, at, task, actor, kind, data, prev).as_bytes()).into()
 }
 
-fn encode(r: &Row) -> Vec<u8> {
+pub(crate) fn encode(r: &Row) -> Vec<u8> {
     let mut w = W::default();
     w.u64(r.seq).i64(r.at).opt_str(r.task.as_deref()).str(&r.actor).str(&r.kind).str(&r.data).raw(&r.prev).raw(&r.hash);
     w.0
 }
 
-fn decode(b: &[u8]) -> Result<Row, Error> {
+pub(crate) fn decode(b: &[u8]) -> Result<Row, Error> {
     let mut r = R::new(b);
     let row = Row { seq: r.u64()?, at: r.i64()?, task: r.opt_str()?, actor: r.str()?, kind: r.str()?, data: r.str()?, prev: r.arr32()?, hash: r.arr32()? };
     if !r.done() {

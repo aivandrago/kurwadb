@@ -96,6 +96,63 @@ the semantics (constraints, transactions, linearizability), not the volume.
 | **sealed values** | connections (already encrypted by dop), TOTP seeds | a field/body kind `sealed`: bytes the caller encrypted (envelope: `key_id`, nonce, ciphertext); the secret guard (ADR 0015) skips sealed values by design and refuses unsealed secret shapes; the data key stays in dop's keyring / a Kubernetes Secret, never in the store |
 | **ring collections** | `machine_gauge` slots, `poller_run` last N | a collection option `keep_last: N` per key prefix, trimmed in the same write |
 
+### 3.1 Step 0: where it stands
+
+| feature | status | API (core / `@kurwa/core`) | tests |
+|---|---|---|---|
+| transactions | **merged** | `Store::txn(ops, conds)` / `txn(ops, conds)`; record versions (`Doc::version`, the write sequence `Stats::lsn`) | `core/tests/txn.rs`: SIGKILL at each point of a commit (frame appended, synced, between chain rows, before memory) and from outside, 12 rounds; a log cut at any byte holds whole transactions only; a model of random transactions through compaction and reopen; compare-and-set from 8 threads |
+| unique constraints | **merged** | a collection schema (`Store::schema_set` / `schemaSet`) with unique keys over one or more fields, optionally partial (`unless` a field has a value); `get_unique` / `getUnique`; a duplicate is refused (`Conflict`, in a transaction `failed.kind = "unique"`), also a schema over records that break it | `core/tests/unique.rs`: keys in puts and transactions (swap two keys in one transaction, free and take a key in one), partial keys and schema checks; random transactions against a model through compaction and reopen (proptest); 8 threads × 300 transactions on 6 seeds checked as one serial history (never two holders of a key) |
+| record TTL | **merged** | an expiry per record (`DocIn::expires_at` / `expiresAt` or `ttlMs`), in a transaction too; a default retention per collection (schema `ttl_ms` / `ttlMs`); no timer: expired records are skipped by every read and removed at compaction | `core/tests/ttl.rs`: expired records invisible to get, count, ids, list, search, composite/unique reads and conditions, their unique keys free; the format stays old until an expiry is used; random puts, expiries and clock ticks against a model through compaction and reopen (proptest) |
+| sequences | **merged** | `Store::seq_next(name, n)` / `seqNext`, `seq_last` / `seqLast`; inside a transaction a put can take its id from a sequence (`TxnId::Seq` / `idFrom`), or a `seq` op takes values | `core/tests/seq.rs`: values from 1, in and out of transactions, a refused transaction gives its values back; 8 threads never get the same value; SIGKILL children at random points: after a restart no value acknowledged before is issued again |
+| composite indexes | **merged** | schema `indexes: [{name, fields}]`; `Store::list_index(coll, index, prefix, lo, hi, limit, desc)` / `listIndex`: equality on the leading fields, a range on the next one, ascending or descending, expired records skipped | `core/tests/composite.rs`: (workspace, status, updated) reads; random puts, deletes and schema changes against a model with every prefix/range/direction/limit, through compaction and reopen (proptest) |
+| schema and migrations | **merged** | `Store::migrate(name, version, f)` / `migrate(name, version, fn)`: the writes of `f` (records, schemas, counters, chain rows) and the mark that `name` ran commit as one transaction, on the condition that it has not run; `migration(name)`, `migrations()`; a refused migration is an error and is not marked | `core/tests/migrate.rs`: once per store across reopen and compaction, a refused one not marked, a schema change with a data change; 8 threads × 20 migrations run each once; a process running 24 migrations killed (SIGKILL) at each point of a commit over 8 restarts: every migration ran exactly once, in order, its writes whole |
+| sealed values | **merged** | schema `sealed: true`: every body must be a sealed envelope `kurwa:sealed:v1:<key id>:<nonce>:<ciphertext>` (base64url), made by the caller, who holds the keys (`sealed::seal` / `seal`, `openSealed`); no text and no vector next to it; a schema over plain records is refused; the CLI shows `<sealed, key …, n bytes>`, never the value | `core/tests/sealed.rs`: plain, JSON and damaged bodies refused, also in a transaction, no text/vector, kept across reopen, the snapshot holds only the envelope; envelope round trip and refusals (unit) |
+| rings | **merged** | schema `keep_last: {by, keep}` / `keepLast`: the newest `keep` records (by id) of each group of `by` stay; older ones are deleted in the same frame as the put that pushed them out (also several puts of a group in one transaction) | `core/tests/ring.rs`: last runs per component, several puts in one transaction, records outside every group kept, the ring rebuilt on open; random puts and deletes against a model through compaction and reopen (proptest) |
+
+**Idle cost** (*measured* 2026-12-23, build server, release build, `core/tests/idle.rs`): a store open with every
+step-0 feature in use (records that expire, a ring, a unique key, a sequence, group commit, a cache entry with a
+TTL, a chain) used **0 ms CPU over 60 s** idle (process utime + stime, 10 ms clock tick). There is no timer: expiry,
+rings and group commit act only when something is written or read.
+
+The format check below was run again with all of step 0 in the new build (same digests, same results).
+
+**On-disk format.** A store that never used a step-0 feature writes exactly what it wrote before (snapshot `KWS2`,
+the same log frames), so an older build still opens it. The first transaction (or any later step-0 feature) logs a
+format mark; from then on snapshots are `KWS3` (the write sequence and each record's version and expiry), and an
+older build refuses the store (`not a snapshot of this version` / `unknown operation`) instead of misreading it.
+Checked on **copies** of both live profiles' store directories (pre-deploy copies, 2026-12-23, *measured*): the
+digest of everything a read-only open sees (records with bodies, fields, text and vectors; cache; counters; every
+chain row hash) is the same from the old build and the new one; after the new build compacts the copy without using
+a step-0 feature the file is still `KWS2` and the old build reads the same digest; after a transaction it is `KWS3`,
+the new build's digest is unchanged and the old build refuses it. (Profile one: 391 facts, 67 learned items, 53
+counters, chains of 10 447, 854 and 189 rows; profile two: chain of 178 rows.) Script: `core/tests/real_copy.rs`.
+
+**Chain rows in a transaction** are logged in the transaction's frame, appended to their chain files after the frame
+is synced, and appended again on open when a crash came in between; a row there already must have the same hash.
+
+### 3.2 Later, not built: a separate audit-log store for other applications
+
+An idea for after step 0: applications with a large audit trail (for example clinic applications) could write it
+to a KurwaDB server instead of their main relational database, so audit rows no longer load it. Step 0 is designed
+so this works without a new storage model; what it would still need:
+
+* **Shape.** One chain per tenant (append-only, hash-chained rows, verified end to end) for the tamper-evident trail,
+  and beside it a records collection with one small record per row (`actor`, `entity`, `at`, the chain's `seq`),
+  written in the **same transaction** as the chain row (§3.1: chain rows in a transaction), so both exist or neither.
+  Reads by actor, by entity or by time range are composite-index reads (`(actor, at)`, `(entity, at)`) on that
+  collection; the chain gives the row and its proof.
+* **Server-mode API.** Today chains and transactions are reached from the embedded API (Rust, Node). A server
+  process needs them over the network frontends (HTTP and RESP) or a small client: append a row (with its index
+  record) as one call, read a chain by `seq` and by time, verify a range, list by index; with authentication per
+  tenant and one writer per chain (the chain is a total order).
+* **Retention.** Index records can expire (TTL, §3.1). A chain today is never trimmed: retention for a chain needs a
+  design of its own — segments closed with a signed checkpoint (last hash, count, time), so old segments can be
+  removed or archived while the remaining chain still verifies from the checkpoint. Not in step 0.
+* **Data residency.** The store and its backups must stay in the country of the clinics (e.g. Russia) where the law
+  requires it: one server per jurisdiction, no replication or backup copy across borders.
+* **Load.** Group commit (one sync per window for many writers) and the composite indexes are what makes this
+  cheaper than rows in the main database; to be measured on a copy of a real trail before anything is decided.
+
 ## 4. Mapping (table → collection)
 
 * One collection per table, prefixed by area: `task.tasks`, `task.plans`, `task.steps`, `task.approvals`,

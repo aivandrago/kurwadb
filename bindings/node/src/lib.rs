@@ -13,6 +13,7 @@ fn err(e: k::Error) -> Error {
         k::Error::Corrupt(_) => "KURWA_CORRUPT",
         k::Error::Invalid(_) => "KURWA_INVALID",
         k::Error::Locked(_) => "KURWA_LOCKED",
+        k::Error::Conflict(_) => "KURWA_CONFLICT",
         k::Error::Poisoned(_) => "KURWA_POISONED",
         k::Error::Closed => "KURWA_CLOSED",
     };
@@ -70,6 +71,10 @@ pub struct RecordIn {
     pub embed: Option<bool>,
     /// Index the text without keeping it (`get` then returns no text).
     pub index_only: Option<bool>,
+    /// ms since the epoch after which the record is gone.
+    pub expires_at: Option<i64>,
+    /// …or this many ms from now.
+    pub ttl_ms: Option<i64>,
 }
 
 #[napi(object)]
@@ -78,6 +83,181 @@ pub struct RecordOut {
     pub body: String,
     pub fields: Vec<FieldIn>,
     pub text: Vec<String>,
+    /// The write sequence of the write that last put it (compare-and-set in `txn`).
+    pub version: i64,
+    /// ms since the epoch; absent: never expires
+    pub expires_at: Option<i64>,
+}
+
+#[napi(object)]
+pub struct UniqueIn {
+    pub name: String,
+    pub fields: Vec<String>,
+    /// A record with this value of this field is not in the key (a partial unique key).
+    pub unless: Option<FieldIn>,
+}
+
+#[napi(object)]
+pub struct SchemaIn {
+    pub version: Option<u32>,
+    pub unique: Option<Vec<UniqueIn>>,
+    /// Records put without their own expiry expire this many ms after the put.
+    pub ttl_ms: Option<i64>,
+    pub indexes: Option<Vec<IndexIn>>,
+    /// Every body is a sealed value (see `seal`), with no text and no vector.
+    pub sealed: Option<bool>,
+    /// A ring: the newest `keep` records (by id) of each group of `by`.
+    pub keep_last: Option<RingIn>,
+}
+
+#[napi(object)]
+pub struct RingIn {
+    pub by: Vec<String>,
+    pub keep: u32,
+}
+
+#[napi(object)]
+pub struct SealedIn {
+    pub key_id: String,
+    pub nonce: Buffer,
+    pub ciphertext: Buffer,
+}
+
+/// The envelope text of bytes the caller encrypted: the body of a record in a sealed collection.
+#[napi]
+pub fn seal(e: SealedIn) -> Result<String> {
+    k::sealed::seal(&k::sealed::Envelope { key_id: e.key_id, nonce: e.nonce.to_vec(), ciphertext: e.ciphertext.to_vec() }).map_err(err)
+}
+
+/// Read a sealed body back (key id, nonce, ciphertext); throws when it is not one.
+#[napi]
+pub fn open_sealed(body: String) -> Result<SealedIn> {
+    let e = k::sealed::open(body.as_bytes()).map_err(err)?;
+    Ok(SealedIn { key_id: e.key_id, nonce: e.nonce.into(), ciphertext: e.ciphertext.into() })
+}
+
+#[napi(object)]
+pub struct IndexIn {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
+#[napi(object)]
+pub struct ListIndexIn {
+    pub index: String,
+    /// Values of the first fields of the index.
+    pub prefix: Option<Vec<Either<String, i64>>>,
+    /// A range on the next field (both inclusive).
+    pub gte: Option<Either<String, i64>>,
+    pub lte: Option<Either<String, i64>>,
+    pub limit: Option<u32>,
+    pub desc: Option<bool>,
+}
+
+fn schema_in(s: SchemaIn) -> k::Schema {
+    k::Schema {
+        version: s.version.unwrap_or(0),
+        unique: s.unique.unwrap_or_default().into_iter().map(|u| k::Unique { name: u.name, fields: u.fields, unless: u.unless.map(|f| (f.name, val(f.value))) }).collect(),
+        ttl_ms: s.ttl_ms.unwrap_or(0),
+        indexes: s.indexes.unwrap_or_default().into_iter().map(|x| k::Index { name: x.name, fields: x.fields }).collect(),
+        sealed: s.sealed.unwrap_or(false),
+        keep_last: s.keep_last.map(|r| k::Ring { by: r.by, keep: r.keep as u64 }),
+    }
+}
+
+fn schema_out(s: k::Schema) -> SchemaIn {
+    SchemaIn {
+        version: Some(s.version),
+        unique: Some(s.unique.into_iter().map(|u| UniqueIn { name: u.name, fields: u.fields, unless: u.unless.map(|(name, v)| FieldIn { name, value: out_val(&v) }) }).collect()),
+        ttl_ms: (s.ttl_ms != 0).then_some(s.ttl_ms),
+        indexes: Some(s.indexes.into_iter().map(|x| IndexIn { name: x.name, fields: x.fields }).collect()),
+        sealed: s.sealed.then_some(true),
+        keep_last: s.keep_last.map(|r| RingIn { by: r.by, keep: r.keep.min(u32::MAX as u64) as u32 }),
+    }
+}
+
+fn record_out(d: k::Doc) -> RecordOut {
+    RecordOut {
+        id: d.id as i64,
+        body: String::from_utf8_lossy(&d.body).into_owned(),
+        fields: d.fields.iter().map(|(n, v)| FieldIn { name: n.clone(), value: out_val(v) }).collect(),
+        text: d.text.into_iter().map(|(_, t)| t).collect(),
+        version: d.version as i64,
+        expires_at: (d.expires_at != 0).then_some(d.expires_at),
+    }
+}
+
+/// One operation of a transaction (index.js builds these from `{ put }`, `{ delete }`, `{ counter }`, `{ chain }`).
+#[napi(object)]
+pub struct TxnOpIn {
+    /// "put", "delete", "counter", "chain" or "schema"
+    pub op: String,
+    /// "schema": the schema (absent: remove it)
+    pub schema: Option<SchemaIn>,
+    /// "seq": the sequence; "put": take the record's id from this sequence (its `id` is ignored)
+    pub seq: Option<String>,
+    /// "seq": how many values (default 1); "migrated": the migration's version
+    pub n: Option<i64>,
+    /// "migrated": the migration's name
+    pub migration: Option<String>,
+    pub coll: Option<String>,
+    pub record: Option<RecordIn>,
+    pub id: Option<i64>,
+    pub counter: Option<CounterIn>,
+    pub stream: Option<String>,
+    pub row: Option<ChainIn>,
+}
+
+/// One condition: `version`, `exists`, `absent` or `field` + `eq` on a record (`coll`, `id`); or `counter` with
+/// `gte` / `lte`.
+#[napi(object)]
+pub struct CondIn {
+    pub coll: Option<String>,
+    pub id: Option<i64>,
+    pub version: Option<i64>,
+    pub exists: Option<bool>,
+    pub absent: Option<bool>,
+    pub field: Option<String>,
+    pub eq: Option<Either<String, i64>>,
+    pub counter: Option<String>,
+    pub gte: Option<i64>,
+    pub lte: Option<i64>,
+    /// The migration of this name has not run.
+    pub not_migrated: Option<String>,
+}
+
+#[napi(object)]
+pub struct MigrationOut {
+    pub name: String,
+    pub version: u32,
+    pub at: i64,
+}
+
+#[napi(object)]
+pub struct TxnFailOut {
+    pub index: u32,
+    /// "cond" or "limit"
+    pub kind: String,
+    pub message: String,
+}
+
+/// What one operation did: `id` (put), `deleted` (delete), `value` (counter), `row` (chain).
+#[napi(object)]
+pub struct TxnOutItem {
+    pub id: Option<i64>,
+    /// "seq": the first value taken
+    pub first: Option<i64>,
+    pub deleted: Option<bool>,
+    pub value: Option<i64>,
+    pub row: Option<ChainRow>,
+}
+
+#[napi(object)]
+pub struct TxnOutResult {
+    pub ok: bool,
+    pub failed: Option<TxnFailOut>,
+    pub lsn: i64,
+    pub results: Vec<TxnOutItem>,
 }
 
 #[napi(object)]
@@ -188,6 +368,8 @@ pub struct StatsOut {
     pub chain_bytes: i64,
     pub generation: i64,
     pub recovered_cut: i64,
+    pub lsn: i64,
+    pub v3: bool,
 }
 
 fn row_out(r: k::chain::Row) -> ChainRow {
@@ -213,6 +395,83 @@ fn row_in(row: ChainRow) -> Result<k::chain::Row> {
         data: row.data,
         prev: k::chain::unhex(&row.prev).map_err(err)?,
         hash: k::chain::unhex(&row.hash).map_err(err)?,
+    })
+}
+
+fn doc_in(r: RecordIn) -> Result<(u64, k::DocIn)> {
+    Ok((
+        id_of(r.id)?,
+        k::DocIn {
+            body: r.body.into_bytes(),
+            fields: r.fields.unwrap_or_default().into_iter().map(|f| (f.name, val(f.value))).collect(),
+            text: r.text.unwrap_or_default().into_iter().map(|t| (t.weight as f32, t.text)).collect(),
+            vector: r.vector.map(|v| v.into_iter().map(|x| x as f32).collect()),
+            embed: r.embed.unwrap_or(false),
+            index_only: r.index_only.unwrap_or(false),
+            expires_at: match (r.expires_at, r.ttl_ms) {
+                (Some(e), _) => e,
+                (None, Some(t)) if t > 0 => k::now_ms().saturating_add(t),
+                _ => 0,
+            },
+        },
+    ))
+}
+
+fn invalid(m: &str) -> Error {
+    Error::new(Status::InvalidArg, format!("KURWA_INVALID: {m}"))
+}
+
+fn txn_op(o: TxnOpIn) -> Result<k::TxnOp> {
+    let coll = || o.coll.clone().filter(|c| !c.is_empty()).ok_or_else(|| invalid("a transaction operation needs a collection"));
+    Ok(match o.op.as_str() {
+        "put" => {
+            let c = coll()?;
+            let mut rec = o.record.ok_or_else(|| invalid("put: a record"))?;
+            if o.seq.is_some() {
+                rec.id = 0;
+            }
+            let (id, doc) = doc_in(rec)?;
+            let id = match o.seq {
+                Some(s) => k::TxnId::Seq(s),
+                None => k::TxnId::Id(id),
+            };
+            k::TxnOp::Put { coll: c, id, doc }
+        }
+        "delete" => k::TxnOp::Delete { coll: coll()?, id: id_of(o.id.ok_or_else(|| invalid("delete: an id"))?)? },
+        "counter" => {
+            let i = o.counter.ok_or_else(|| invalid("counter: an item"))?;
+            k::TxnOp::CounterAdd(k::CounterItem { name: i.name, delta: i.delta, limit: i.limit, expires_at: i.expires_at })
+        }
+        "chain" => {
+            let r = o.row.ok_or_else(|| invalid("chain: a row"))?;
+            k::TxnOp::ChainAppend { stream: o.stream.ok_or_else(|| invalid("chain: a stream"))?, at: r.at, task: r.task, actor: r.actor, kind: r.kind, data: r.data }
+        }
+        "migrated" => k::TxnOp::Migrated { name: o.migration.ok_or_else(|| invalid("migrated: a name"))?, version: o.n.unwrap_or(0).clamp(0, u32::MAX as i64) as u32 },
+        "seq" => k::TxnOp::SeqNext { name: o.seq.ok_or_else(|| invalid("seq: a sequence name"))?, n: o.n.unwrap_or(1).max(0) as u64 },
+        "schema" => k::TxnOp::Schema { coll: coll()?, schema: o.schema.map(schema_in) },
+        x => return Err(invalid(&format!("unknown transaction operation \"{x}\""))),
+    })
+}
+
+fn cond(c: CondIn) -> Result<k::Cond> {
+    if let Some(name) = c.not_migrated {
+        return Ok(k::Cond::NotMigrated { name });
+    }
+    if let Some(name) = c.counter {
+        return Ok(k::Cond::Counter { name, min: c.gte, max: c.lte });
+    }
+    let coll = c.coll.ok_or_else(|| invalid("a condition needs a collection or a counter"))?;
+    let id = id_of(c.id.ok_or_else(|| invalid("a condition on a record needs an id"))?)?;
+    Ok(if let Some(v) = c.version {
+        k::Cond::Version { coll, id, version: v.max(0) as u64 }
+    } else if c.absent == Some(true) {
+        k::Cond::Absent { coll, id }
+    } else if let Some(field) = c.field {
+        k::Cond::FieldEq { coll, id, field, value: val(c.eq.ok_or_else(|| invalid("a field condition needs eq"))?) }
+    } else if c.exists == Some(true) {
+        k::Cond::Exists { coll, id }
+    } else {
+        return Err(invalid("a condition: version, exists, absent, or field with eq"));
     })
 }
 
@@ -245,31 +504,97 @@ impl Store {
 
     #[napi]
     pub fn put(&self, coll: String, records: Vec<RecordIn>) -> Result<()> {
-        let mut docs = Vec::with_capacity(records.len());
-        for r in records {
-            docs.push((
-                id_of(r.id)?,
-                k::DocIn {
-                    body: r.body.into_bytes(),
-                    fields: r.fields.unwrap_or_default().into_iter().map(|f| (f.name, val(f.value))).collect(),
-                    text: r.text.unwrap_or_default().into_iter().map(|t| (t.weight as f32, t.text)).collect(),
-                    vector: r.vector.map(|v| v.into_iter().map(|x| x as f32).collect()),
-                    embed: r.embed.unwrap_or(false),
-                    index_only: r.index_only.unwrap_or(false),
-                },
-            ));
-        }
+        let docs = records.into_iter().map(doc_in).collect::<Result<Vec<_>>>()?;
         self.s.put_many(&coll, docs).map_err(err)
+    }
+
+    /// Operations as one durable, all-or-nothing write, when every condition holds (see kurwa-core `txn`).
+    #[napi]
+    pub fn txn(&self, ops: Vec<TxnOpIn>, conds: Option<Vec<CondIn>>) -> Result<TxnOutResult> {
+        let ops = ops.into_iter().map(txn_op).collect::<Result<Vec<_>>>()?;
+        let conds = conds.unwrap_or_default().into_iter().map(cond).collect::<Result<Vec<_>>>()?;
+        let r = self.s.txn(ops, &conds).map_err(err)?;
+        Ok(TxnOutResult {
+            ok: r.ok,
+            failed: r.failed.map(|f| TxnFailOut { index: f.index as u32, kind: f.kind.as_str().to_string(), message: f.message }),
+            lsn: r.lsn as i64,
+            results: r
+                .outs
+                .into_iter()
+                .map(|o| match o {
+                    k::TxnOut::Put { id } => TxnOutItem { id: Some(id as i64), first: None, deleted: None, value: None, row: None },
+                    k::TxnOut::Deleted(d) => TxnOutItem { id: None, first: None, deleted: Some(d), value: None, row: None },
+                    k::TxnOut::Counter(v) => TxnOutItem { id: None, first: None, deleted: None, value: Some(v), row: None },
+                    k::TxnOut::Chain(r) => TxnOutItem { id: None, first: None, deleted: None, value: None, row: Some(row_out(r)) },
+                    k::TxnOut::Seq(v) => TxnOutItem { id: None, first: Some(v as i64), deleted: None, value: None, row: None },
+                    k::TxnOut::Migrated => TxnOutItem { id: None, first: None, deleted: None, value: None, row: None },
+                    k::TxnOut::Schema => TxnOutItem { id: None, first: None, deleted: None, value: None, row: None },
+                })
+                .collect(),
+        })
+    }
+
+    /// Set a collection's schema (null removes it): unique keys checked against the records already there.
+    #[napi]
+    pub fn schema_set(&self, coll: String, schema: Option<SchemaIn>) -> Result<()> {
+        self.s.schema_set(&coll, schema.map(schema_in)).map_err(err)
+    }
+
+    #[napi]
+    pub fn schema(&self, coll: String) -> Option<SchemaIn> {
+        self.s.schema(&coll).map(schema_out)
+    }
+
+    /// The live record holding a unique key.
+    #[napi]
+    pub fn get_unique(&self, coll: String, name: String, key: Vec<Either<String, i64>>) -> Result<Option<RecordOut>> {
+        let key: Vec<k::Val> = key.into_iter().map(val).collect();
+        Ok(self.s.get_unique(&coll, &name, &key).map_err(err)?.map(record_out))
+    }
+
+    /// Ids by a composite index: equality on its first fields, a range on the next one.
+    #[napi]
+    pub fn list_index(&self, coll: String, q: ListIndexIn) -> Result<Vec<i64>> {
+        let prefix: Vec<k::Val> = q.prefix.unwrap_or_default().into_iter().map(val).collect();
+        Ok(self
+            .s
+            .list_index(&coll, &q.index, &prefix, q.gte.map(val), q.lte.map(val), q.limit.unwrap_or(1000) as usize, q.desc.unwrap_or(false))
+            .map_err(err)?
+            .into_iter()
+            .map(|x| x as i64)
+            .collect())
+    }
+
+    #[napi]
+    pub fn migration(&self, name: String) -> Option<MigrationOut> {
+        self.s.migration(&name).map(|(version, at)| MigrationOut { name, version, at })
+    }
+
+    #[napi]
+    pub fn migrations(&self) -> Vec<MigrationOut> {
+        self.s.migrations().into_iter().map(|(name, version, at)| MigrationOut { name, version, at }).collect()
+    }
+
+    /// Take `n` new values of a sequence (durable, never issued twice): the first.
+    #[napi]
+    pub fn seq_next(&self, name: String, n: Option<i64>) -> Result<i64> {
+        self.s.seq_next(&name, n.unwrap_or(1).max(0) as u64).map(|v| v as i64).map_err(err)
+    }
+
+    #[napi]
+    pub fn seq_last(&self, name: String) -> i64 {
+        self.s.seq_last(&name) as i64
+    }
+
+    /// The version of a record, if it is there.
+    #[napi]
+    pub fn version(&self, coll: String, id: i64) -> Result<Option<i64>> {
+        Ok(self.s.version(&coll, id_of(id)?).map(|v| v as i64))
     }
 
     #[napi]
     pub fn get(&self, coll: String, id: i64) -> Result<Option<RecordOut>> {
-        Ok(self.s.get(&coll, id_of(id)?).map(|d| RecordOut {
-            id: d.id as i64,
-            body: String::from_utf8_lossy(&d.body).into_owned(),
-            fields: d.fields.iter().map(|(n, v)| FieldIn { name: n.clone(), value: out_val(v) }).collect(),
-            text: d.text.into_iter().map(|(_, t)| t).collect(),
-        }))
+        Ok(self.s.get(&coll, id_of(id)?).map(record_out))
     }
 
     /// Bodies of many records at once (missing ids are skipped).
@@ -472,6 +797,8 @@ impl Store {
             chain_bytes: s.chain_bytes as i64,
             generation: s.generation as i64,
             recovered_cut: s.recovered_cut as i64,
+            lsn: s.lsn as i64,
+            v3: s.v3,
         }
     }
 

@@ -149,6 +149,10 @@ impl Masker {
 
     /// Bytes as shown: JSON is masked field by field, other text by shape; binary is described, not shown.
     pub fn value(&self, b: &[u8]) -> Shown {
+        // a sealed value is ciphertext: say what it is, never show it (also with --show-secrets: it is not text)
+        if let Ok(e) = kurwa_core::sealed::open(b) {
+            return Shown::Text(format!("<sealed, key {}, {} bytes>", e.key_id, e.ciphertext.len()));
+        }
         match std::str::from_utf8(b) {
             Ok(s) => match serde_json::from_str::<Value>(s) {
                 Ok(mut v) if s.trim_start().starts_with(['{', '[']) => {

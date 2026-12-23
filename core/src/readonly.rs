@@ -76,6 +76,8 @@ pub struct OpenReport {
     pub cache_sets: u64,
     pub cache_deletes: u64,
     pub counter_sets: u64,
+    /// Chain rows written by transactions (their chain files hold them too).
+    pub chain_rows: u64,
     /// By (collection, id), oldest first: only with `ReadOptions::history`.
     pub history: HashMap<(String, u64), Vec<Version>>,
     /// How many opens it took (more than 1 when the writer compacted meanwhile).
@@ -259,7 +261,8 @@ impl Store {
     pub fn ids_after(&self, coll: &str, after: Option<u64>, limit: usize) -> Vec<u64> {
         let g = self.lock();
         let Some(c) = g.colls.get(coll) else { return vec![] };
-        let mut v: Vec<u64> = c.docs.keys().copied().filter(|id| after.is_none_or(|a| *id > a)).collect();
+        let now = now_ms();
+        let mut v: Vec<u64> = c.docs.values().filter(|d| d.expires_at == 0 || d.expires_at > now).map(|d| d.id).filter(|id| after.is_none_or(|a| *id > a)).collect();
         v.sort_unstable();
         v.truncate(limit);
         v
@@ -323,6 +326,9 @@ fn open_once(dir: &Path, o: &ReadOptions) -> Result<(Inner, OpenReport, bool), A
         cache: BTreeMap::new(),
         counters: HashMap::new(),
         chains: HashMap::new(),
+        schemas: HashMap::new(),
+        seqs: BTreeMap::new(),
+        migrations: BTreeMap::new(),
         analyzer: text::Analyzer::default(),
         #[cfg(feature = "embed")]
         embedder: None,
@@ -332,6 +338,8 @@ fn open_once(dir: &Path, o: &ReadOptions) -> Result<(Inner, OpenReport, bool), A
         recovered_cut: 0,
         lock: None,
         read_only: true,
+        lsn: 0,
+        v3: false,
     };
     let mut rep = OpenReport::default();
     if before.is_some() {
@@ -369,6 +377,8 @@ fn open_once(dir: &Path, o: &ReadOptions) -> Result<(Inner, OpenReport, bool), A
     let fresh = ident(&sp).map_err(fail)? == before;
     rep.wal_frames = frames.len() as u64;
     for (fi, ops) in frames.into_iter().enumerate() {
+        // the write sequence moves on by one a frame, as in the writer
+        inner.lsn += 1;
         for op in ops {
             account(&inner, &mut rep, fi as u64, &op, o.history);
             inner.apply(op);
@@ -444,5 +454,7 @@ fn account(inner: &Inner, rep: &mut OpenReport, frame: u64, op: &Op, history: bo
         Op::CacheSet { .. } => rep.cache_sets += 1,
         Op::CacheDel { .. } => rep.cache_deletes += 1,
         Op::CounterSet { .. } => rep.counter_sets += 1,
+        Op::ChainRow { .. } => rep.chain_rows += 1,
+        Op::Format { .. } | Op::SchemaSet { .. } | Op::SeqSet { .. } | Op::Migrated { .. } => {}
     }
 }
