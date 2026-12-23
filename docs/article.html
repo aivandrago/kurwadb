@@ -1,0 +1,1067 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>A database that stores keys and nothing else</title>
+<meta name="description" content="What falls out of one constraint, and the six bugs that only turned up when I measured.">
+<meta name="author" content="kurwadb">
+<meta property="og:title" content="A database that stores keys and nothing else">
+<meta property="og:description" content="What falls out of one constraint, and the six bugs that only turned up when I measured.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://kurwadb.dev/article.html">
+<link rel="canonical" href="https://kurwadb.dev/article.html">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+<style>
+  :root {
+    --ground: #fff8ea; --surface: #ffffff; --sunken: #fff1d6; --ink: #2b2118;
+    --muted: #6f6154; --faint: #9c8b7a; --outline: #2b2118; --rule: #ead9bd;
+    --accent: #e2761b; --teal: #16a5c4; --leaf: #57a536; --sun: #f4bc36;
+    --sun-soft: #fff0c4; --berry: #e2574c; --berry-soft: #ffe0dc; --shadow: #2b2118;
+    --fur: #c9752a; --fur-light: #f2c692;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --ground: #2a2018; --surface: #362a1f; --sunken: #413223; --ink: #fdf3e3;
+      --muted: #c3b09a; --faint: #91806e; --outline: #140e08; --rule: #4d3d2c;
+      --accent: #f59a3c; --teal: #4cc8e0; --leaf: #7ec95f; --sun: #f7cc5c;
+      --sun-soft: #3d2f12; --berry: #f2776b; --berry-soft: #3d1f1b; --shadow: #140e08;
+      --fur: #d98b3f; --fur-light: #f3cb9b;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --ground: #2a2018; --surface: #362a1f; --sunken: #413223; --ink: #fdf3e3;
+    --muted: #c3b09a; --faint: #91806e; --outline: #140e08; --rule: #4d3d2c;
+    --accent: #f59a3c; --teal: #4cc8e0; --leaf: #7ec95f; --sun: #f7cc5c;
+    --sun-soft: #3d2f12; --berry: #f2776b; --berry-soft: #3d1f1b; --shadow: #140e08;
+    --fur: #d98b3f; --fur-light: #f3cb9b;
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; background: var(--ground); color: var(--ink);
+    font-family: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-size: 18px; line-height: 1.72; -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 720px; margin: 0 auto; padding-inline: clamp(20px, 5vw, 40px); }
+  a { color: var(--accent); font-weight: 500; text-decoration-thickness: 2px; text-underline-offset: 3px; }
+  :focus-visible { outline: 3px solid var(--teal); outline-offset: 3px; border-radius: 6px; }
+  code, pre { font-family: "IBM Plex Mono", ui-monospace, Menlo, monospace; }
+  code { font-size: 0.88em; background: var(--sunken); padding: 1px 5px; border-radius: 5px; }
+
+  .topbar { display: flex; align-items: center; gap: 10px; padding-block: 26px 0; }
+  .topbar b { font-family: "IBM Plex Mono", monospace; font-size: 1rem; font-weight: 600; }
+  .topbar a { text-decoration: none; color: var(--ink); display: flex; align-items: center; gap: 10px; }
+  .bobr-mark { width: 30px; height: 30px; flex: none; }
+  .bobr .fur, .bobr .muzzle, .bobr .nose, .bobr .teeth, .bobr .fur-in {
+    stroke: var(--outline); stroke-width: 3; stroke-linejoin: round;
+  }
+  .bobr .fur { fill: var(--fur); } .bobr .fur-in, .bobr .muzzle { fill: var(--fur-light); }
+  .bobr .eye, .bobr .nose { fill: var(--outline); } .bobr .teeth { fill: #fffdf5; }
+  .bobr .cheek { fill: var(--berry); opacity: 0.45; }
+  .bobr .split { stroke: var(--outline); stroke-width: 2; }
+
+  header.post { padding-block: clamp(34px, 6vw, 58px) clamp(22px, 3vw, 34px); }
+  h1 {
+    margin: 0; font-size: clamp(2rem, 5.4vw, 3rem); font-weight: 700;
+    letter-spacing: -0.03em; line-height: 1.08; text-wrap: balance;
+  }
+  .dek { margin: 18px 0 0; font-size: clamp(1.05rem, 2.2vw, 1.22rem); color: var(--muted); text-wrap: pretty; }
+  .byline {
+    margin-top: 22px; padding-top: 16px; border-top: 2.5px solid var(--outline);
+    font-family: "IBM Plex Mono", monospace; font-size: 0.76rem;
+    letter-spacing: 0.06em; text-transform: uppercase; color: var(--faint);
+    display: flex; flex-wrap: wrap; gap: 6px 18px;
+  }
+
+  h2 {
+    margin: clamp(38px, 6vw, 54px) 0 14px; font-size: clamp(1.35rem, 3vw, 1.7rem);
+    font-weight: 700; letter-spacing: -0.02em; text-wrap: balance;
+  }
+  h2::before {
+    content: ""; display: block; width: 44px; height: 5px; border-radius: 999px;
+    background: var(--accent); margin-bottom: 14px;
+  }
+  h2:nth-of-type(3n + 2)::before { background: var(--teal); }
+  h2:nth-of-type(3n + 3)::before { background: var(--leaf); }
+
+  h3 {
+    margin: clamp(28px, 4vw, 38px) 0 10px; font-size: clamp(1.1rem, 2.4vw, 1.3rem);
+    font-weight: 700; letter-spacing: -0.01em; text-wrap: balance;
+  }
+
+  p { margin: 0 0 18px; text-wrap: pretty; }
+
+  pre {
+    margin: 0 0 22px; padding: 16px 18px; background: var(--sunken);
+    border: 2.5px solid var(--outline); border-radius: 14px;
+    overflow-x: auto; font-size: 0.82rem; line-height: 1.65;
+  }
+  pre code { background: none; padding: 0; font-size: inherit; }
+
+  blockquote {
+    margin: 0 0 22px; padding: 16px 20px; background: var(--sun-soft);
+    border: 2.5px solid var(--outline); border-radius: 14px; box-shadow: 5px 5px 0 var(--shadow);
+    font-size: 1.04rem;
+  }
+  blockquote p:last-child { margin: 0; }
+
+  .scroll { overflow-x: auto; margin-bottom: 22px; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
+  th, td { text-align: left; padding: 10px 14px 10px 0; border-bottom: 2px dashed var(--rule); vertical-align: top; }
+  th { font-size: 0.74rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  td.num { font-family: "IBM Plex Mono", monospace; font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; color: var(--accent); }
+
+  figure { margin: 0 0 26px; }
+  .plate {
+    background: #fcfcfb; border: 2.5px solid var(--outline); border-radius: 14px;
+    box-shadow: 5px 5px 0 var(--shadow); padding: 10px; overflow-x: auto;
+  }
+  .plate img { display: block; width: 100%; min-width: 560px; height: auto; }
+  figcaption { margin-top: 10px; font-size: 0.84rem; color: var(--muted); }
+
+  ul { padding-left: 22px; margin: 0 0 18px; }
+  li { margin-bottom: 8px; }
+
+  .end {
+    margin-top: clamp(40px, 6vw, 60px); padding: 18px 20px;
+    border: 2.5px solid var(--outline); border-radius: 14px; background: var(--surface);
+    box-shadow: 5px 5px 0 var(--shadow);
+  }
+  .end p { margin: 0 0 10px; }
+  .end p:last-child { margin: 0; }
+
+  footer {
+    margin-top: 40px; border-top: 2.5px solid var(--outline); padding-block: 24px 56px;
+    display: flex; flex-wrap: wrap; gap: 8px 22px; font-size: 0.88rem; color: var(--muted);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+  }
+
+  /* animated comparison bars: script adds .in when they scroll into view */
+  .abars { margin: 18px 0 8px; }
+  .abars .r { display: grid; grid-template-columns: 150px minmax(0, 1fr) 110px; gap: 10px; align-items: center; padding: 4px 0; font-size: 0.86rem; }
+  .abars .t { height: 16px; background: var(--sunken); border: 2px solid var(--outline); border-radius: 999px; overflow: hidden; }
+  .abars .t i { display: block; height: 100%; width: 0; background: var(--teal); border-right: 2px solid var(--outline); border-radius: 999px; transition: width 1.3s cubic-bezier(.2,.8,.2,1); }
+  .abars .r.hot .t i { background: var(--accent); }
+  .abars .r.bad .t i { background: var(--berry); }
+  .abars.in .t i { width: var(--w); }
+  .abars .v { font-family: "IBM Plex Mono", monospace; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+  @media (max-width: 560px) { .abars .r { grid-template-columns: 96px minmax(0, 1fr) 84px; font-size: 0.8rem; } }
+  @media (prefers-reduced-motion: reduce) { .abars .t i { transition: none; } }
+</style>
+</head>
+<body>
+<!-- site-nav:start -->
+<nav class="knav" aria-label="Site">
+  <div class="knav-in">
+    <a class="knav-brand" href="index.html"><img src="favicon.svg" alt="">kurwadb</a>
+    <div class="knav-links">
+      <a href="index.html">Home</a>
+      <a href="article.html" aria-current="page">Article</a>
+      <a href="dashboard.html">Dashboard</a>
+      <a href="https://github.com/aivandrago/kurwadb/blob/main/PERFORMANCE.md">Performance</a>
+    </div>
+    <a class="knav-gh" href="https://github.com/aivandrago/kurwadb" aria-label="Source on GitHub" title="Source on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg></a>
+    <details class="knav-menu">
+      <summary aria-label="Menu"><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></summary>
+      <div class="knav-drop">
+          <a href="index.html">Home</a>
+          <a href="article.html" aria-current="page">Article</a>
+          <a href="dashboard.html">Dashboard</a>
+          <a href="https://github.com/aivandrago/kurwadb/blob/main/PERFORMANCE.md">Performance</a>
+          <a href="https://github.com/aivandrago/kurwadb">GitHub</a>
+      </div>
+    </details>
+    <a class="knav-demo" href="dashboard.html"><span class="live"></span><span class="txt">Live demo</span></a>
+  </div>
+</nav>
+<style>
+  .knav { --kn-bg: rgba(255, 248, 234, 0.82); --kn-ink: #2b2118; --kn-muted: #6f6154; --kn-rule: #ead9bd;
+    --kn-accent: #e2761b; --kn-accent-soft: rgba(226, 118, 27, 0.12); --kn-panel: #fffaf0;
+    position: sticky; top: 0; z-index: 50; background: var(--kn-bg); border-bottom: 1px solid var(--kn-rule);
+    -webkit-backdrop-filter: saturate(160%) blur(14px); backdrop-filter: saturate(160%) blur(14px);
+    font: 500 14.5px/1.2 "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .knav { --kn-bg: rgba(42, 32, 24, 0.85); --kn-ink: #fdf3e3; --kn-muted: #c3b09a;
+      --kn-rule: #4d3d2c; --kn-accent: #f59a3c; --kn-accent-soft: rgba(245, 154, 60, 0.14); --kn-panel: #362a1f; }
+  }
+  :root[data-theme="dark"] .knav { --kn-bg: rgba(42, 32, 24, 0.85); --kn-ink: #fdf3e3; --kn-muted: #c3b09a;
+    --kn-rule: #4d3d2c; --kn-accent: #f59a3c; --kn-accent-soft: rgba(245, 154, 60, 0.14); --kn-panel: #362a1f; }
+  .knav * { box-sizing: border-box; }
+  .knav-in { max-width: 1180px; margin: 0 auto; padding: 0 clamp(16px, 4vw, 40px); height: 58px;
+    display: flex; align-items: center; gap: 18px; }
+  .knav a { color: var(--kn-muted); text-decoration: none; font-weight: 500; }
+  .knav a:hover { color: var(--kn-ink); }
+  .knav-brand { display: flex; align-items: center; gap: 9px; color: var(--kn-ink) !important; font-weight: 700 !important;
+    font-size: 16px; letter-spacing: -0.01em; white-space: nowrap; }
+  .knav-brand img { width: 26px; height: 26px; border-radius: 7px; }
+  .knav-links { display: flex; gap: 20px; margin-left: auto; white-space: nowrap; }
+  .knav-links a[aria-current="page"], .knav-menu a[aria-current="page"] { color: var(--kn-accent); }
+  .knav-links a[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--kn-accent); padding-bottom: 3px; }
+  .knav-gh { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; flex: none;
+    border-radius: 9px; border: 1px solid var(--kn-rule); }
+  .knav-demo { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 13px; border-radius: 10px;
+    flex: none; white-space: nowrap; font-size: 13.5px; font-weight: 600 !important; color: var(--kn-accent) !important;
+    border: 1px solid var(--kn-accent); background: var(--kn-accent-soft); }
+  .knav-demo .live { width: 7px; height: 7px; border-radius: 50%; background: var(--kn-accent); box-shadow: 0 0 9px var(--kn-accent);
+    animation: knav-pulse 2.4s ease-in-out infinite; }
+  @keyframes knav-pulse { 50% { opacity: .35; } }
+  @media (prefers-reduced-motion: reduce) { .knav-demo .live { animation: none; } }
+  .knav-menu { display: none; position: relative; margin-left: auto; }
+  .knav-menu summary { list-style: none; cursor: pointer; width: 38px; height: 34px; border-radius: 9px;
+    border: 1px solid var(--kn-rule); display: flex; align-items: center; justify-content: center; color: var(--kn-ink); }
+  .knav-menu summary::-webkit-details-marker { display: none; }
+  .knav-menu[open] summary { border-color: var(--kn-accent); }
+  .knav-menu .knav-drop { position: absolute; right: 0; top: 44px; min-width: 200px; background: var(--kn-panel);
+    border: 1px solid var(--kn-rule); border-radius: 12px; padding: 8px; box-shadow: 0 12px 30px rgba(0, 0, 0, .18);
+    display: flex; flex-direction: column; }
+  .knav-menu .knav-drop a { padding: 10px 12px; border-radius: 8px; }
+  .knav-menu .knav-drop a:hover { background: var(--kn-accent-soft); }
+  @media (max-width: 760px) {
+    .knav-links, .knav-gh { display: none; }
+    .knav-menu { display: block; }
+    .knav-demo { margin-left: 0; }
+  }
+  @media (max-width: 380px) { .knav-demo span.txt { display: none; } }
+</style>
+<!-- site-nav:end -->
+<div class="wrap">
+
+  <header class="post">
+    <h1>A database that stores keys and nothing else</h1>
+    <p class="dek">One constraint, followed all the way down — and the six bugs that
+       only turned up once I stopped describing the thing and started measuring it.</p>
+    <div class="byline">
+      <span>Elixir · BEAM</span>
+      <span>about 38 minutes</span>
+      <span>updated 11 October 2026, 0.18.0</span>
+      <span><a href="https://github.com/aivandrago/kurwadb">github.com/aivandrago/kurwadb</a></span>
+    </div>
+  </header>
+
+  <p>There is a question that keeps coming back in different clothes. <em>Have I already
+     seen this?</em> Deduplicating a message bus that redelivers. Idempotency keys on a
+     payment endpoint. Rate-limit buckets. Blocklists. A crawler's set of fetched URLs.</p>
+
+  <p>Every general-purpose store can answer it, and each one charges for generality this
+     question does not need: a value to put somewhere, a leader to elect, a merge to
+     resolve, a scan to avoid, a JVM to tune. So I went the other way and built a store
+     that supports exactly one data type — the key — to find out what that buys.</p>
+
+  <p>The short version: more than I expected, and the interesting parts were not the
+     ones I designed.</p>
+
+  <h2>What the constraint pays for</h2>
+
+  <p>With no values, two concurrent writes to the same key cannot disagree about
+     anything except whether the key exists. That collapses the hardest problem in a
+     replicated store into a comparison of two integers:</p>
+
+<pre><code>{key, lamport, node, alive?, wall, expires_at}
+
+def merge(a, b), do: if newer?(a, b), do: a, else: b   # total order on {lamport, node}</code></pre>
+
+  <p>Commutative, associative, idempotent. Two replicas that have seen the same writes
+     agree, in any order, with nothing exchanged. Compare what the application has to do
+     elsewhere: read a vector clock and resolve siblings in Riak, reason about per-cell
+     timestamps and <code>gc_grace_seconds</code> in Cassandra, write conditional
+     expressions in DynamoDB. Here it does nothing, because there is nothing to lose.</p>
+
+  <blockquote>
+    <p>The per-key metadata is four fixed fields and does not grow with the cluster or
+       with write history — unlike a vector clock, which grows with every actor that
+       ever touched the key.</p>
+  </blockquote>
+
+  <p>Two more things fall out. There is no leader, so there is no election and no pause
+     during failover; any node coordinates any key, and losing one costs capacity rather
+     than availability. And because a key is its own payload, the replica-local answer is
+     a single <code>:ets.lookup</code> in the caller's own process — no mailbox, no copy,
+     no serialisation. That path measures 338 nanoseconds.</p>
+
+  <h2>An unexpected detour through Plan 9</h2>
+
+  <p>Partway in it became obvious that the data model already existed somewhere else. In
+     Plan 9, data <em>is</em> a name in a namespace — and a set with no values is a
+     directory of empty files. The mapping is not a metaphor, it is the same structure:</p>
+
+<pre><code>stat    →  member?     walking to a key fails with ENOENT when it is absent
+create  →  add
+remove  →  delete</code></pre>
+
+  <p>So the store speaks 9P as a second frontend. Mount it, and you inspect the database
+     with <code>ls</code>, <code>cat</code> and <code>stat</code>, with no client library
+     at all; control files replace a pile of admin endpoints. Adding the whole thing
+     changed nothing in the replication core.</p>
+
+  <p>Plan 9's union mounts came along for free too. <code>bind -a</code> makes one name
+     resolve through several directories in order, which — for a store that holds only
+     keys — is exactly set union. Named sets compose at read time, copying nothing:
+     <code>member_any?(["blacklist", "greylist"], key)</code> is three concurrent quorum
+     reads that stop at the first <code>true</code>.</p>
+
+  <p>Where Plan 9 does not fit, it does not fit hard, and the honest thing is to say so:
+     9P is stateful and walk-oriented, which is the wrong shape for fanning a write out
+     to replicas, and it has nothing to say about quorums. Nodes replicate over Erlang
+     distribution. 9P is a client frontend and nothing more.</p>
+
+  <h2>Bug one: the repair that repaired 80% of it</h2>
+
+  <p>Three nodes on one machine, <code>n=3 r=2 w=2</code>. Kill a node, write ten keys,
+     bring it back, read the keys so read repair can heal it. It healed eight.</p>
+
+  <p>The immediate cause: read repair only fixes replicas that <em>answered</em>, and a
+     quorum of two returns as soon as two of three have replied — so the third usually
+     misses its own repair. The deeper cause was worse. The ring was built from reachable
+     nodes, so a node that went down dropped out of the preference list entirely.
+     Ownership moved on the way down and moved back on the way up, and in between nobody
+     was responsible for the writes the absent node missed. There was nothing accumulating
+     for it because, as far as the ring was concerned, it was not a replica.</p>
+
+  <p>The fix is the Dynamo one: build the ring from every node the cluster has ever
+     verified, and apply reachability on top as a separate set. A key's replicas then do
+     not move when a node blinks — it keeps its share of the keyspace, and the writes it
+     could not take become a hint queue that drains when it returns.</p>
+
+  <figure>
+    <div class="plate"><img src="adr/write-path.svg" alt="Sequence diagram: the coordinator stamps one record, sends it to the two reachable replicas, answers ok once two acknowledge, and keeps a hint for the unreachable third, which is replayed when that node comes back" loading="lazy"></div>
+    <figcaption>A write with one replica down, and the hint that heals it later.</figcaption>
+  </figure>
+
+  <p>Same scenario afterwards: ten keys queued as hints while the node was away, replayed
+     on rejoin, 30 keys on all three nodes, queue empty, and not a single read involved.</p>
+
+  <h2>Bug two: a default argument that rebuilt the ring on every request</h2>
+
+  <p>Writing up the performance numbers meant replacing estimates with measurements, and
+     the first measurement found something embarrassing. A single-node write cost 51 µs,
+     and profiling each layer put 42 of them in one place: working out which nodes own
+     the key. That is a SHA-256 and a binary search. It should be under a microsecond.</p>
+
+<pre><code>def ring, do: :persistent_term.get(@pt_ring, empty_ring())</code></pre>
+
+  <p>Elixir evaluates arguments eagerly. <code>empty_ring()</code> builds a 128-point
+     consistent hash ring — 128 hashes and a sort — and it was being built on
+     <em>every single request</em>, as the default value for a key that was always
+     present. A lazy default:</p>
+
+  <div class="scroll">
+    <table>
+      <thead><tr><th>Operation</th><th>Before</th><th>After</th></tr></thead>
+      <tbody>
+        <tr><td>Placement lookup</td><td class="num">42.19 µs</td><td class="num">0.32 µs</td></tr>
+        <tr><td><code>Kurwa.add</code></td><td class="num">51.34 µs</td><td class="num">4.88 µs</td></tr>
+        <tr><td><code>Kurwa.member?</code></td><td class="num">49.08 µs</td><td class="num">2.80 µs</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Ten times faster on the write path, from deleting one pair of parentheses' worth of
+     eagerness. It had been there since the first commit, invisible, because nothing in
+     the test suite cares how long a correct answer takes.</p>
+
+  <h2>Bug three: the number I published was wrong</h2>
+
+  <p>The HTTP gateway measured 113,000 requests per second with keep-alive and 5,900
+     without, so I wrote that connection reuse is worth 19×, and put it on the site.</p>
+
+  <p>It is worth about 4×. The 5,900 figure was taken by hand immediately after a
+     30,000-request run, and it was counting sockets stuck in <code>TIME_WAIT</code>
+     rather than anything about the server. Measured properly, from a script, on a fresh
+     node: 32,500.</p>
+
+  <blockquote>
+    <p>This is why the benchmarks now live in the repository instead of in my shell
+       history. Every number on the site and in the docs is produced by a script anyone
+       can run, and a version that is slower than the one before it is treated as a
+       broken release rather than a new baseline.</p>
+  </blockquote>
+
+  <p>The correction is still in the docs with the old figure struck through, because a
+     silently restated number is indistinguishable from a number nobody checked.</p>
+
+  <h2>What a cluster test found that a unit test could not</h2>
+
+  <p>Automating the three-node scenario turned up one more thing. A node whose BEAM was
+     killed came back with <em>nothing</em>, not with what it had: the write-ahead log
+     append was sitting in a buffer the periodic fsync had not reached yet.</p>
+
+  <p>Which means a replica falls behind in two different ways, and only one of them was
+     covered:</p>
+
+  <div class="scroll">
+    <table>
+      <thead><tr><th>How it fell behind</th><th>Who knows</th><th>What fixes it</th></tr></thead>
+      <tbody>
+        <tr><td>Unreachable when the write happened</td><td>the coordinator</td><td>hinted handoff</td></tr>
+        <tr><td>Acknowledged the write, then crashed</td><td><strong>nobody</strong></td><td>read repair only</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>The second row is why there is now a setting that fsyncs every write for anyone who
+     wants the window closed — and why the next thing built was active anti-entropy: a
+     background pass that compares replicas and repairs what it finds, whether or not
+     anybody reads the keys.</p>
+
+  <p>That part had a pleasant surprise in it. Anti-entropy is normally a Merkle tree, so
+     that two replicas holding millions of keys can compare roots and descend only where
+     they differ instead of shipping everything. With no values, the tree is not worth
+     building. A leaf digest is a hash over a handful of fixed-size fields, and the
+     entire vector of 4096 bucket digests is 32 KB — one message, one round trip, no
+     descent at all. The comparison a tree exists to avoid turns out to be cheaper than
+     the tree.</p>
+
+  <blockquote>
+    <p>The test is the scenario that motivated it: kill a node hard so it loses eight
+       writes it had already acknowledged, restart it, read nothing, run one repair
+       round. All eight come back.</p>
+  </blockquote>
+
+  <h2>The numbers, and where they do not apply</h2>
+
+  <p>On one laptop, all three nodes sharing the same CPU: a local membership check in
+     361 ns, a quorum across three nodes in about 40 µs, 64,600 writes and 68,600 reads
+     per second at 64 concurrent clients, 131,000 requests per second through the HTTP
+     gateway with keep-alive, and 128 bytes of RAM per key. How the quorum got from 52 µs
+     to 40, and why the HTTP figure is not comparable with the earlier ones, is
+     <a href="#where-a-quorum-read-went">further down</a>.</p>
+
+  <p>Figures from different days on a laptop come from different machines. Between
+     September and October this one got slower at anything that uses every core: the
+     September release, checked out and run again, lost 10–20%, and so did the <em>same
+     Redis binary</em> with the same client, 142,600 down to 102,400. So only figures
+     taken side by side on the same day are compared below.</p>
+
+  <p>That last number is the one that decides how much a machine can hold, which is why
+     there is now a second engine. It keeps recent keys in memory and older ones in
+     immutable sorted files, with nothing in RAM per table but a Bloom filter and a
+     sparse index — three bytes per key rather than 128, so the same machine holds
+     about 43 times more. The filter is what makes that work, and it pays off in the
+     direction that matters: at first, a key that <em>is</em> there cost a seek at 11.8 µs,
+     and a key that is not was answered from memory in 380 nanoseconds, faster than the
+     in-memory engine manages. For a store whose usual answer is "no, not seen", the
+     common case is the fast one.</p>
+
+  <p>Both engines answer the same behaviour contract, and the way that is checked is by
+     running the entire test suite against each of them rather than asserting it.</p>
+
+  <h2>One function in Rust, and what it taught</h2>
+
+  <p>The Bloom filter is the read path of the on-disk engine, so it was the obvious thing
+     to make fast. In Rust, a membership check on a filter that has to examine every probe
+     went from 2 728 ns to 45 — sixty times.</p>
+
+  <p>The end-to-end number is the one worth quoting, and it is much smaller: an on-disk
+     read of an absent key went from 380 ns to 280, about 26%. Once the filter stopped
+     being slow it stopped being most of the cost. A present key barely moved at all.</p>
+
+  <blockquote>
+    <p>A sixty-fold improvement to a function is a twenty-six percent improvement to the
+       operation. That is not a disappointment, it is the reason to measure instead of
+       assert — the next thing worth touching is now somewhere else.</p>
+  </blockquote>
+
+  <h2>And the next thing was not Rust at all</h2>
+
+  <p>A present key still cost 11 µs, so I timed the pieces of that read rather than
+     guessing at it again:</p>
+
+  <div class="scroll">
+    <table>
+      <tbody>
+        <tr><td><code>:file.pread</code> of the block</td><td class="num">7.2 µs — 83%</td></tr>
+        <tr><td>decode, index search, calls</td><td class="num">1.4 µs — 16%</td></tr>
+        <tr><td>the Bloom filter</td><td class="num">0.05 µs — 1%</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>The function I had just made sixty times faster was one percent of the read. What
+     cost everything was a one-line decision made weeks earlier: the file handle was
+     opened without <code>:raw</code>, so that any process could use it. A non-raw handle
+     in Erlang is a message round trip to the process that owns the file. The same 1 KB
+     read, measured both ways: <strong>6.41 µs shared, 1.46 µs raw.</strong></p>
+
+  <p>Raw handles belong to the process that opened them, so a table cannot keep one and
+     hand it round — which is why I had avoided them. The fix is that a table now holds
+     no handle at all. It is plain data, which is what belongs in shared storage anyway,
+     and each reading process opens its own raw handle on first use and keeps it, capped
+     so a compacted-away table cannot pin inodes forever.</p>
+
+  <div class="scroll">
+    <table>
+      <thead><tr><th>On-disk read of a key that is present</th><th></th></tr></thead>
+      <tbody>
+        <tr><td>before any of this</td><td class="num">11.8 µs</td></tr>
+        <tr><td>Bloom filter in Rust</td><td class="num">11.0 µs</td></tr>
+        <tr><td>key moved out of the encoded payload</td><td class="num">10.0 µs</td></tr>
+        <tr><td>raw file handles, in the benchmark</td><td class="num">3.6 µs</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Three times faster overall, and the part that did almost none of it was the part
+     written in Rust. I do not regret the Rust — the filter is now genuinely free, which
+     is why an absent key answers in 200 nanoseconds. But if I had profiled the pieces
+     before reaching for a faster language, I would have found the 83% first, and it was
+     a one-line change.</p>
+
+  <p>What is <em>not</em> in Rust is the more deliberate half. The rule for what may cross
+     over is: a narrow interface, pure CPU, no I/O, no awareness of the cluster, and short
+     enough never to hold a scheduler. That excludes almost everything here. The entire
+     node-to-node protocol is <strong>79 lines</strong> of Elixir, because the runtime
+     already provides the transport, the framing, the serialisation, the timeouts and the
+     up/down events. In Rust those 79 lines are a few thousand — and they are the part
+     that is hard to get right. Both cluster bugs in this project were ten-line fixes
+     precisely because the transport underneath already worked. So the split is the one
+     Riak made with LevelDB, not the one Scylla made by rewriting Cassandra in C++.</p>
+
+  <p>It is optional, too: without <code>cargo</code> the project compiles, the Elixir
+     implementation is used, and a test checks that the two agree on six thousand probes.
+     A filter that disagrees with itself is a filter that says no to a key it holds.</p>
+
+  <h2>Bug four: the benchmark ran in the wrong process</h2>
+
+  <p>That 3.6 µs was true, and it was not what a request paid. Measuring the on-disk
+     engine over HTTP for the first time — a million keys loaded, eight tables on disk,
+     a key from the first batch — it answered 47,800 requests a second against 104,000
+     for the in-memory engine. A 3.6 µs read cannot halve anything at that rate.</p>
+
+  <p>A raw handle belongs to the process that opened it, so the fix had cached one per
+     process. The benchmark reads from a single process, opened each file once, and never
+     saw the cost again. A real read never runs in a process that lives: the quorum gives
+     every replica call a fresh worker so that late replies die with it, and a call from
+     another node arrives through <code>:erpc</code>, which spawns one too. So every read
+     opened the file, read one block, and closed it as the worker exited.</p>
+
+  <div class="scroll">
+    <table>
+      <thead><tr><th>On-disk read of a key that is present</th><th></th></tr></thead>
+      <tbody>
+        <tr><td>0.7.0, a shared handle</td><td class="num">11.0 µs</td></tr>
+        <tr><td>0.8.0, from the benchmark's one process</td><td class="num">2.55 µs</td></tr>
+        <tr><td>0.8.0, from a fresh process — what a request did</td><td class="num">28.7 µs</td></tr>
+        <tr><td>0.8.1, a pool of readers that own the handles</td><td class="num">3.4 µs</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>The release that was three times faster in the benchmark was two and a half times
+     slower in use. The fix is a reader per scheduler that opens each table once and keeps
+     it: a read sends it the path and the range, and gets the block back as a
+     reference-counted binary, so nothing is copied. One message each way instead of an
+     <code>open</code> and a <code>close</code>.</p>
+
+  <blockquote>
+    <p>This is the second bug in this article that no test could have found, because
+       the answer was right every time. The lesson is narrower than "measure": measure the
+       path a request takes, from the process it takes it in. The benchmark now does.</p>
+  </blockquote>
+
+  <h2>Measured against Redis, on the same machine</h2>
+
+  <p>Redis's own guide is blunt that comparing one benchmark tool's output to another's
+     and extrapolating is pointless. It is right, so I did not do that: I built Redis
+     8.0.3 here and ran both servers on this laptop, one at a time, asked the same
+     question by a client with the same concurrency. Then I did it twice more, and the
+     second time I found the clients had been the ceiling all along — so these figures
+     are from the third: four client threads on each side, a million requests, three
+     runs each.</p>
+
+  <p>A million 13-byte members:</p>
+
+  <div class="scroll">
+    <table>
+      <thead><tr><th>Bytes of RAM per key</th><th></th></tr></thead>
+      <tbody>
+        <tr><td>redis <code>SET</code>, hashtable encoding</td><td class="num">30.2 B</td></tr>
+        <tr><td>kurwadb, in-memory engine</td><td class="num">128.1 B</td></tr>
+        <tr><td>kurwadb, on-disk engine</td><td class="num">3.0 B</td></tr>
+        <tr><td>a Bloom filter on its own</td><td class="num">1.2 B</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Membership over the wire, one node, no replication on either side:</p>
+
+  <div class="scroll">
+    <table>
+      <tbody>
+        <tr><td>redis <code>SISMEMBER</code> (RESP)</td><td class="num">142 800 /sec</td></tr>
+        <tr><td>kurwadb <code>GET /k/:key</code> (HTTP + JSON)</td><td class="num">118 900 /sec</td></tr>
+        <tr><td>kurwadb, same question across a 3-node quorum</td><td class="num">68 600 /sec</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>An earlier version of this article guessed that Redis and the in-memory engine were
+     in the same league on memory. <strong>They are not: Redis is four times better.</strong>
+     Some of that gap is what we store — a kurwadb record carries a Lamport stamp, the
+     node that issued it, a tombstone flag, a wall clock and an expiry, about 40 bytes of
+     content against Redis's 13, because those five fields are what make it replicate and
+     expire. The rest is BEAM term overhead.</p>
+
+  <p>The interesting direction is the other one. <strong>The on-disk engine uses ten times
+     less memory than Redis</strong>, and that is not a language question at all: what is
+     in RAM is a Bloom filter rather than the keys.</p>
+
+  <p><strong>Redis is about 20% faster on throughput.</strong> For one day this article
+     said it was a tie — 102,400 against 103,300, inside 2% on every run — and I read
+     that as both servers having outgrown their storage. It was both <em>clients</em>
+     having hit theirs. <code>ab</code> is one thread, and so is
+     <code>redis-benchmark</code> unless told otherwise. Against the same kurwadb node at
+     the same 64 connections, one <code>ab</code> read 96,900 requests a second and four of
+     them, summed, 133,900. Given four client threads each, Redis pulls ahead again.</p>
+
+  <p>I put that remaining gap down to HTTP and JSON against a binary protocol, and wrote
+     that closing it was a protocol question. So kurwadb learned RESP, and the same
+     <code>redis-benchmark</code> drove both servers: one request at a time, Redis still
+     answers 15–20% more, and kurwadb answers RESP exactly as fast as it answers HTTP.
+     The protocol was never the gap. It is the cost of a request inside the server — a
+     process per connection, a placement lookup, a quorum of one — and pipelined, where
+     Redis's single thread over one dictionary is at its best, it leads by 2.2 times.
+     That is a real result about Redis, not a flaw in the measurement, and it belongs
+     in the same table as the memory figure that goes the other way.</p>
+
+  <p>The site used to list the on-disk engine at "115–123k" over HTTP as well. The script
+     never measured that: it writes a single key into whichever engine is the default, so
+     the figure was the in-memory one copied across. Measuring it properly is what found
+     bug four. With a million keys and the one asked for on disk:</p>
+
+  <div class="scroll">
+    <table>
+      <thead><tr><th><code>GET /k/:key</code>, 1M keys, 64 clients</th><th>In-memory</th><th>On-disk</th></tr></thead>
+      <tbody>
+        <tr><td>key present</td><td class="num">~122 000 /sec</td><td class="num">92 000 /sec</td></tr>
+        <tr><td>key absent</td><td class="num">~117 000 /sec</td><td class="num">116 000 /sec</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>A hit from disk costs a quarter of the throughput; a miss costs nothing, because the
+     filter answers it without touching the file. The data set sits in the OS page cache
+     here, so "from disk" means a syscall answered from memory — the steady state for a
+     set that fits in page cache, and the best case for one that does not.</p>
+
+  <h2 id="where-a-quorum-read-went">Where a quorum read went</h2>
+
+  <p>With the clients out of the way, the next number to take apart was the cluster: a
+     read across three nodes cost 52 µs. Timed in pieces, from inside one of the nodes:</p>
+
+  <div class="scroll">
+    <table>
+      <tbody>
+        <tr><td>the whole read, <code>n=3 r=2</code></td><td class="num">52.5 µs</td></tr>
+        <tr><td>a bare message to another node and back</td><td class="num">29.9 µs</td></tr>
+        <tr><td><code>:erpc.call</code> to another node, doing nothing</td><td class="num">40.3 µs</td></tr>
+        <tr><td>the quorum's own processes, no work in them</td><td class="num">4.4 µs</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Thirty microseconds is one round trip through the kernel's TCP stack on loopback, and
+     no code of mine shortens it; on separate machines it becomes the network. The rest
+     was mine. <code>:erpc</code> spawns a process on the far node for every call, which
+     was ten microseconds on top of the round trip, and the quorum started a collector and
+     then a worker per replica just to wait for each answer.</p>
+
+  <p>So a read or write now goes as a plain message to one of sixteen long-lived processes
+     on each replica, and the collector sends them itself — sending does not block, so the
+     workers had nothing to do. The first version was <em>slower</em> than before, 56 µs,
+     because I had put a monitor on each remote process so that a dead node would fail the
+     request at once. Monitoring a process on another node is two more signals over the
+     wire. <code>monitor_node</code> gets the same answer from the local distribution
+     layer without sending anything, and costs about a microsecond.</p>
+
+  <div class="scroll">
+    <table>
+      <thead><tr><th>3 nodes, <code>n=3 r=2 w=2</code></th><th>Before</th><th>After</th></tr></thead>
+      <tbody>
+        <tr><td>a read, one client</td><td class="num">50.9 µs</td><td class="num">40.8 µs</td></tr>
+        <tr><td>writes, 64 clients</td><td class="num">46 200 /sec</td><td class="num">64 600 /sec</td></tr>
+        <tr><td>reads, 64 clients</td><td class="num">48 000 /sec</td><td class="num">68 600 /sec</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>Bug five: an ok that did nothing</h2>
+
+  <p>Making the quorum faster made one cluster test fail more often — the test that
+     rewinds a replica to a newer delete underneath the cluster, reads to repair it, then
+     adds the key back and expects to see it. It had been flaky for days on the on-disk
+     engine, and I had filed it under timing. It was a bug.</p>
+
+  <p>A write is stamped by the clock of the node that coordinates it. The repair that the
+     read triggered goes out asynchronously from a <em>different</em> node, so the add that
+     followed could be stamped by a coordinator that had not heard of the delete yet — with
+     a lower stamp. Every replica then kept the delete, as last-writer-wins says it should,
+     and every replica answered <code>ok</code> with the version it kept. The coordinator
+     counted those as acknowledgements. The client was told the key was added; it was
+     not.</p>
+
+  <p>The fix is to read the answers. A replica already returns the winner of its merge;
+     if that is not the record the coordinator sent, the coordinator raises its clock past
+     it and writes once more, with the stamp it would have used had it known. On the common
+     path every winner is the record just sent, and it costs nothing. A test now builds
+     that state on purpose and failed until the change; the flaky one has passed twenty
+     runs in a row since.</p>
+
+  <blockquote>
+    <p>It took a performance change to expose a correctness bug, which is the argument for
+       not leaving a flaky test flaky. "Fails one run in three" was the only symptom of a
+       write that could be acknowledged and lost.</p>
+  </blockquote>
+
+  <h2 id="seven-protocols-one-path">Seven protocols, one path</h2>
+
+  <p>Plan 9 turned out to be the first of several. kurwadb now also answers the
+     PostgreSQL, MySQL, Redis, MongoDB and SQL Server wire protocols, so <code>psql</code>,
+     <code>mysql</code>, <code>redis-cli</code>, <code>mongosh</code>, <code>sqlcmd</code>
+     and the drivers people already have connect to it as they are. With HTTP, that sounds
+     like seven products. It is one, and the reason is worth showing, because
+     it is the same reason 9P cost nothing: the store underneath was never told what a
+     protocol is.</p>
+
+  <p>Follow one query. A Python program, through psycopg, asks
+     <code>SELECT key FROM seen WHERE key = $1</code> with <code>'order:1'</code>:</p>
+
+<pre><code>psycopg              Parse, Bind, Execute, Sync - PostgreSQL protocol 3.0
+  │
+Kurwa.Pg.Server      one process per connection; bytes into messages
+  │
+Kurwa.Sql            text → tokens → {:select, from: "seen", where: key = $1}
+  │                  → Namespace.member?("seen", "order:1")
+  │  ── below here, nothing knows which protocol asked ──
+Coordinator          storage key &lt;&lt;4, "seen", "order:1"&gt;&gt;; ring → replicas A, B, C
+Quorum               the local replica inline, the others by message; wait for r = 2
+Store                ETS lookup - or memtable, Bloom filter, one pread of a block
+  │
+Record               {key, lamport, node, alive?, wall, expires_at}, merged by
+  │                  last-writer-wins; a replica that lagged is repaired
+Exec                 true → one row, ["order:1"]; false → no rows
+Kurwa.Pg             RowDescription, DataRow, "SELECT 1" - one write to the socket</code></pre>
+
+  <p>Three different things get parsed, by three different layers. The <em>wire</em> is
+     the frontend's: framing, parameter types, text or binary formats, authentication —
+     all of it protocol-specific, none of it about keys. The <em>meaning</em> is the SQL
+     layer's, and it is shared: MySQL arrives through a different codec and a different
+     lexer dialect — backticks, <code>?</code> parameters — and leaves through the same
+     parser and executor as one call, <code>member?</code>. And the <em>data</em> is the
+     core's, which receives that same call whether it came from HTTP, a 9P
+     <code>stat</code>, a SQL <code>SELECT</code>, a Redis <code>SISMEMBER</code> or a
+     MongoDB <code>find</code>.</p>
+
+  <p>As for "the value it returns": there is none to return. A record holds a key, a
+     Lamport stamp, the node that issued it, whether it is alive, a wall clock and an
+     expiry — and nothing a caller wrote other than the key. So the answer to a query is
+     the key itself, or no row; and the only other thing a table can be asked for is
+     <code>ttl</code>, which is derived from the expiry. That is not a limitation of the
+     frontends, it is the constraint this article started with, showing up at the far
+     end of the pipe.</p>
+
+  <p>What each protocol cost was almost entirely its own conversation, not the data.
+     PostgreSQL needed enough of <code>pg_catalog</code> for <code>\dt</code> to list
+     sets, SCRAM, and TLS with channel binding. MySQL needed the system variables its
+     client asks for before you have typed anything, and columns named by their source
+     text, because dictionary cursors look them up that way. Redis needed nothing it
+     did not already have, except honesty about <code>GET</code>, which is an error,
+     because there is no value to get. The one change that went into the core for any of
+     them was <code>add_new</code>, the conditional add behind <code>SET NX</code>,
+     <code>INSERT IGNORE</code> and <code>ON CONFLICT DO NOTHING</code> — and that one was
+     a guarantee the store should have offered anyway.</p>
+
+  <h3>And then MongoDB</h3>
+
+  <p>The same shape predicted what MongoDB would take, so I wrote the prediction down
+     and then built it: a frontend for OP_MSG and BSON, and a table of commands mapped
+     onto calls the core already answers. A collection is a set; a document is
+     <code>{_id: key}</code>. A string <code>_id</code> is the key itself, so the
+     collection <code>seen</code> is the same set SQL calls a table and Redis calls a
+     set.</p>
+
+  <div class="scroll">
+    <table>
+      <thead><tr><th>MongoDB</th><th>kurwadb</th></tr></thead>
+      <tbody>
+        <tr><td><code>find({_id: "a"})</code>, <code>{_id: {$in: […]}}</code></td><td>a membership check per key, returned as a cursor that needs no <code>getMore</code></td></tr>
+        <tr><td><code>insertOne({_id: "a"})</code></td><td><code>add_new</code> — and a second insert gets MongoDB's own <code>E11000 duplicate key</code></td></tr>
+        <tr><td><code>updateOne({_id}, {$setOnInsert: {}}, {upsert: true})</code></td><td>the same, spelled the way MongoDB users dedup</td></tr>
+        <tr><td><code>deleteOne({_id: "a"})</code></td><td><code>n: 1</code>, or <code>n: 0</code> if it was not there</td></tr>
+        <tr><td><code>countDocuments({_id: …})</code></td><td>the members among those — the driver sends it as an aggregation</td></tr>
+        <tr><td><code>find({})</code>, a filter on anything but <code>_id</code></td><td>refused: it would be a scan</td></tr>
+        <tr><td>a document with fields other than <code>_id</code></td><td>refused: there are no values to keep</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>An <code>_id</code> that is not a string — an ObjectId, a number — is stored under
+     a key made from its BSON bytes. It never has to be turned back into a value,
+     because nothing here lists keys: every answer is about an <code>_id</code> the
+     client named, so the reply is the value it sent.</p>
+
+  <p>Two things fit better than expected. MongoDB already treats a duplicate
+     <code>_id</code> as an error, so the single-winner insert that SQL and Redis needed
+     as an extension is simply MongoDB's ordinary semantics. And the cluster had a
+     ready-made disguise: every node answers <code>hello</code> the way a
+     <code>mongos</code> router does. PyMongo, given three kurwadb nodes, reports the
+     topology as <em>Sharded</em> and each node as a <em>Mongos</em>; it wrote 200 keys,
+     I killed one node, and the next 200 writes all succeeded, a repeated
+     <code>_id</code> was still refused, and the first 200 were all there. That is the
+     literal truth of a leaderless store — any node takes any request — and it needed no
+     pretend primary.</p>
+
+  <p>The cost was the conversation, as predicted: <code>hello</code> over the legacy
+     OP_QUERY that drivers still use for their first message, <code>buildInfo</code>,
+     sessions on every command, the questions <code>mongosh</code> asks at startup,
+     SCRAM-SHA-256 over <code>saslStart</code> — the PostgreSQL frontend's own SCRAM, in
+     different envelopes. Nothing below the frontend changed. The official Node.js
+     driver tops out at about 77,000 lookups a second against one node, and that is the
+     driver's ceiling on a shared laptop rather than the server's: decoding the message,
+     running the command and encoding the reply costs the server 5.7 µs, of which the
+     lookup is 0.9.</p>
+
+  <h3>And SQL Server, where the conversation is mostly TLS</h3>
+
+  <p>Microsoft's protocol, TDS, carried the same SQL as PostgreSQL and MySQL with a third
+     dialect in the lexer — <code>[brackets]</code>, <code>@named</code> parameters,
+     <code>TOP</code>, <code>OUTPUT inserted.[key]</code>, and T-SQL's habit of running
+     statements together without semicolons. Its idempotent insert,
+     <code>IF NOT EXISTS (SELECT … WHERE [key] = @k) INSERT …</code>, is recognised whole
+     and becomes <code>add_new</code>, so two racing batches still produce one row.</p>
+
+  <p>What took the time was encryption. Current SQL Server drivers encrypt by default, and
+     TDS 7 does it inside its own framing: the TLS handshake travels as the payload of
+     PRELOGIN packets, both ways, and only afterwards do TLS records go over the socket
+     bare. Erlang's <code>:ssl</code> accepts any transport that looks like
+     <code>gen_tcp</code>, so the fix was a small process standing between the socket and
+     <code>:ssl</code> that wraps what goes out and tells the two kinds of incoming bytes
+     apart by their first one — 0x12 for a PRELOGIN packet, 0x14 to 0x17 for a TLS record.
+     A client that turns encryption off still sends its login encrypted and then carries
+     on in the clear, so the same process also has to hand the socket back mid-connection
+     without a single byte of TLS reaching the client after it.</p>
+
+  <p>And a server with no certificate configured has to make one, as SQL Server does. The
+     first, from Erlang's own test helper, was rejected by Go's x509 parser — and so by
+     <code>sqlcmd</code> — because its RSA key identifier left out a NULL that the standard
+     says is there; the next was rejected by macOS for lacking the extensions a TLS
+     certificate must have. The third is built field by field and works.</p>
+
+  <p>Stored procedures raised the same question as everything else in this store, in a
+     new place: a procedure's definition is a value. Rather than keep values to support
+     <code>CREATE PROCEDURE</code>, procedures are <code>.sql</code> files deployed with
+     each node and read at start, with a hash of them in <code>/info</code> so nodes that
+     disagree are visible. A small interpreter runs a T-SQL subset — variables, IF,
+     EXEC with OUTPUT, THROW — and inside it, <code>IF NOT EXISTS … INSERT</code> is still
+     the one-winner add, where in SQL Server the same text races.</p>
+
+  <p><code>sqlcmd</code>, pymssql and tedious run their checks against it, encrypted and
+     not, with <code>sp_executesql</code> and prepared statements. TLS is the expensive
+     part on the server too: 48,000 lookups a second through tedious with encryption,
+     80,000 without, against about 11 µs of everything else per request.</p>
+
+
+  <h3>And the GUIs, which want a whole server</h3>
+
+  <p>Drivers ask a few questions and then send your queries. GUIs are another animal.
+     DBeaver builds its navigator from fragments - <code>SELECT n.oid,n.*,d.description
+     FROM pg_catalog.pg_namespace n LEFT OUTER JOIN pg_catalog.pg_description d ON
+     ...</code> - and a schema here, a table there, joined and filtered as the click
+     needs. Recognising those one string at a time does not keep up, so the PostgreSQL
+     frontend got a small evaluator instead: modelled <code>pg_namespace</code>,
+     <code>pg_class</code>, <code>pg_attribute</code>, <code>pg_type</code> and friends,
+     <code>alias.*</code> expansion, joins on their <code>ON</code> equalities, a
+     <code>WHERE</code> that lets a row through unless a condition it understands says
+     no. With <code>CREATE SCHEMA</code> mapped to dotted set names, DBeaver lists
+     schemas, tables and the one column, and pgjdbc's own metadata calls agree.</p>
+
+  <p>SQL Server Management Studio is further out still. It runs SMO, which sends dozens
+     of generated batches - temporary tables filled from <code>xp_msver</code>, registry
+     reads, <code>CROSS APPLY</code>, dynamic SQL - and reads every column by type. An
+     interpreter for that is most of SQL Server. So instead of interpreting, I recorded:
+     a 150-line proxy sat between SSMS and a real SQL Server, turned encryption off in
+     PRELOGIN both ways, and wrote down every request and every reply. A decoder turned
+     the replies into templates keyed by the request's normalised text, with the exact
+     column types the server sent; kurwadb replays them, with its own databases, schemas
+     and sets in the rows that are about what it holds. A replay harness sends the
+     recorded session to kurwadb and compares every column type: 60 of 60. SMO chooses
+     its queries by version, so kurwadb now claims the recorded server's version - claim
+     another and SSMS asks questions no recording has.</p>
+
+  <h2>Bug six: the dashboard that made it slower</h2>
+
+  <p>A dashboard needs numbers, so 0.17.0 put counters on every request: its frontend,
+     the coordinator, the replica layer, the shard. The project's rule is that a release
+     slower than the one before is broken, so it was measured against 0.16.0 the same
+     day, in turns. It was broken:</p>
+
+  <div class="abars" data-abars>
+    <div class="r"><span>pgbench, 0.16.0</span><span class="t"><i style="--w:100%"></i></span><span class="v">140 300</span></div>
+    <div class="r bad"><span>pgbench, first cut</span><span class="t"><i style="--w:78%"></i></span><span class="v">110 100</span></div>
+    <div class="r"><span>cluster writes, 0.16.0</span><span class="t"><i style="--w:100%"></i></span><span class="v">65 100</span></div>
+    <div class="r bad"><span>cluster writes, first cut</span><span class="t"><i style="--w:93%"></i></span><span class="v">60 600</span></div>
+  </div>
+
+  <p>Three atomic adds do not cost 20%. What did, in order of embarrassment:</p>
+
+  <ul>
+    <li><strong>An exception per request.</strong> Counting a request against its client
+       connection did <code>:ets.update_counter</code> on a row that only registered
+       connections have, and rescued the <code>ArgumentError</code> for everyone else.
+       Every HTTP request is everyone else. 167 µs, until it asked the process dictionary
+       first.</li>
+    <li><strong>One hot row.</strong> "Replica requests sent to node B" was one ETS counter
+       that all 64 concurrent requests on a node wrote. They queued on it. Peers got slots
+       in a <code>:counters</code> array instead.</li>
+    <li><strong><code>:binary.match/2</code> with a list compiles it every call.</strong> A
+       cheap pre-check meant to spare ordinary queries a regex built an eleven-pattern
+       search automaton on every PostgreSQL query: 13 µs, against 2.2 µs for parsing the
+       whole query. That was the pgbench number.</li>
+    <li><strong>Regex literals have been recompiled on every use since OTP 28.</strong> A
+       compiled regex can no longer live in a module's literals, so <code>~r</code> on a
+       request path is 300 ns of compile before every match. The ones on request paths
+       now compile once into <code>:persistent_term</code>.</li>
+  </ul>
+
+  <p>Fixing those got back to even. Getting ahead came from somewhere else:
+     <code>Application.get_env/3</code> costs about 45 ns, and a read called it five or
+     six times - quorum sizes, timeout, engine, cache switch. Settings now live in
+     <code>:persistent_term</code>, and a membership check that took 905 ns takes 787. The
+     counters were paid for by a cost that had been there since 0.1.0 and nobody had
+     measured, which is the usual way.</p>
+
+  <h2>Asking fewer replicas</h2>
+
+  <p>The next idea was a smart client: compute the ring in the client, send each key
+     straight to a node that holds it, and the coordinator answers its own copy without a
+     hop. JavaScript and Go clients that rebuild the ring bit for bit - checked against
+     927 placements the server's own ring wrote out - took an afternoon. Then they were
+     measured, and they were not faster. Not by a microsecond, on three nodes or five.</p>
+
+  <p>The reason was in the server. A read with <code>r=2</code> asked all three replicas
+     and kept the first two answers. Landing on a replica turned three network requests
+     into two, and a quorum read waits for one remote reply either way, so the latency was
+     identical and the saved message was a third of the traffic - too little to see. But
+     the extra answers bought nothing at all: any two replicas overlap every write's two,
+     because <code>r + w &gt; n</code>. So 0.18.0 asks r - itself first when it holds a
+     copy - and the others only if those take longer than 10 ms, so a stalled replica
+     costs a read the hedge rather than the two-second timeout:</p>
+
+  <div class="abars" data-abars>
+    <div class="r"><span>asks all n</span><span class="t"><i style="--w:64.8%"></i></span><span class="v">63 900/s</span></div>
+    <div class="r hot"><span>asks r (0.18.0)</span><span class="t"><i style="--w:100%"></i></span><span class="v">98 600/s</span></div>
+  </div>
+
+  <p>Reads across three nodes under 64 clients, measured both ways on the same day:
+     <strong>+54%</strong>, one read alone 39.7 to 36.7 µs, writes unchanged because they
+     still go everywhere, as they must. And now the clients' routing means something: on
+     five nodes, reads go from 44,500 a second to 55,400 with both. The lesson is the one
+     from the ring bug, from the other side: the client was right, and measured, and
+     useless, because the cost it was saving was not the cost there was.</p>
+
+  <h2 id="where-this-should-beat-what-people-use-today">Where this should beat what people use today</h2>
+
+  <p>Losing to Redis by 10–20% on one node is not a reason to use anything, and neither would a tie be. The reasons are
+     architectural, and each one is a consequence of storing no values rather than of
+     the code being clever. Only Redis has been measured against here; the comparisons
+     to other systems are about what their designs make them do, not benchmarks.</p>
+
+  <ul>
+    <li><strong>A set larger than RAM, answered exactly.</strong> Open-source Redis keeps
+       every member in memory at 30 bytes each. The on-disk engine keeps 3: a billion
+       keys is roughly 3 GB of RAM against 30. Until 0.8.1 the price of that was an
+       11 µs read for any key that was present — 28.7 in 0.8.0 — and it is 3.4 µs now.
+       Over HTTP that is 75% of the in-memory engine's rate on a hit and all of it on a
+       miss, and a miss is the usual answer to "have I seen this?"</li>
+    <li><strong>Exact where a filter guesses.</strong> A Bloom filter, including RedisBloom,
+       answers "probably" and cannot forget a key. This answers yes or no, deletes, and
+       expires keys on their own. It costs 3.0 bytes per key against the filter's 1.2 —
+       2.5 times the memory to stop being wrong, and to be able to delete.</li>
+    <li><strong>An acknowledged write survives losing a node.</strong> Redis replicates
+       asynchronously, and its own cluster documentation says a failover can lose writes
+       that were already acknowledged. Here <code>w=2</code> of three means a write is on
+       two machines before the client hears "ok", and anti-entropy repairs the replica
+       that acknowledged and then crashed.</li>
+    <li><strong>No failover window.</strong> There is no primary to fail over from. Any node
+       coordinates any key, a dead node costs capacity rather than availability, and nothing
+       waits out a timeout to elect a replacement.</li>
+    <li><strong>Conflicts that cannot happen.</strong> With values gone, two replicas can only
+       disagree about whether a key exists, and the merge is a comparison of two integers.
+       There are no siblings to resolve as in Riak, no conditional writes to compose as in
+       DynamoDB, no per-cell timestamps to reason about as in Cassandra — and repair is one
+       32 KB message instead of a Merkle tree walk.</li>
+  </ul>
+
+  <p>The pattern is the one the whole project keeps finding: the cost of generality is
+     paid in places a key-only store simply does not have. The read path was the missing
+     piece: "it fits on disk" used to mean "it is three times slower when the answer is
+     yes". Now it means ten times the keys per gigabyte for a quarter of the throughput on a
+     hit and none on a miss — which, for a store whose usual answer is no, is the trade
+     you want.</p>
+
+  <p>So, plainly, when not to use this:</p>
+
+  <ul>
+    <li><strong>One node, and the set fits in RAM.</strong> Redis is simpler, has a decade in production and an ecosystem, is 10–20% faster one request at a time and 1.5–2× as fast pipelined, and uses four times less memory than the in-memory engine. Take it.</li>
+    <li><strong>False positives are acceptable and you never delete.</strong> A Bloom filter costs 1.2 bytes per key against the on-disk engine's 3.0 — less of a gap than it used to be, but still a real one.</li>
+    <li><strong>You need scans, listings or queries.</strong> There are none, deliberately, and that will not change.</li>
+    <li><strong>You need the on-disk engine to be mature.</strong> It exists, and passes the same suite as the in-memory one, but it is younger and its compaction is crude.</li>
+    <li><strong>Zero hours in production.</strong> One author, two young client libraries, no TLS between nodes.</li>
+  </ul>
+
+  <h2>The actual lesson</h2>
+
+  <p>Almost nothing in this is new. Consistent hashing with hinted handoff is Dynamo,
+     2007. LWW-Set is textbook CRDT. Quorums with <code>r + w &gt; n</code> are from the
+     same paper. Directories as namespaces is Plan 9 in the eighties.</p>
+
+  <p>What was worth doing was taking one constraint seriously enough to follow it all the
+     way down and see what fell out. Remove values, and the merge function disappears.
+     Remove the merge function, and the leader has nothing left to serialise. Remove the
+     leader, and a membership check is one lookup in your own process. Then the thing
+     turns out to mount as a filesystem, set union turns out to be free, and six wire
+     protocols turn out to be six thin adapters over one call.</p>
+
+  <p>And then you measure it, and discover the ring was being rebuilt on every request -
+     and, a dozen releases later, that a read was asking a replica it never needed.</p>
+
+  <div class="end">
+    <p><strong>kurwadb</strong> is MIT-licensed, 397 tests — run against both engines — plus
+       21 against three real distributed nodes, and about as production-ready as that sentence implies.</p>
+    <p><a href="https://github.com/aivandrago/kurwadb">Source</a> ·
+       <a href="https://github.com/aivandrago/kurwadb/blob/main/docs/adr/0001-key-only-distributed-set.md">The case for the design</a> ·
+       <a href="https://github.com/aivandrago/kurwadb/blob/main/ARCHITECTURE.md">Architecture, including what is deliberately missing</a> ·
+       <a href="/">kurwadb.dev</a></p>
+  </div>
+
+  <footer>
+    <span>MIT</span>
+    <span><a href="/">kurwadb.dev</a></span>
+    <span><a href="https://github.com/aivandrago/kurwadb">github.com/aivandrago/kurwadb</a></span>
+  </footer>
+
+</div>
+<script>
+(function () {
+  var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  document.querySelectorAll("[data-abars]").forEach(function (el) {
+    if (reduced || !("IntersectionObserver" in window)) { el.classList.add("in"); return; }
+    var io = new IntersectionObserver(function (es) {
+      es.forEach(function (e) { if (e.isIntersecting) { el.classList.add("in"); io.disconnect(); } });
+    }, { rootMargin: "0px 0px -15% 0px" });
+    io.observe(el);
+  });
+})();
+</script>
+</body>
+</html>

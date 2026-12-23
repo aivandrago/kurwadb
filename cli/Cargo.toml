@@ -1,0 +1,27 @@
+[package]
+name = "kurwa-cli"
+version = "0.1.0"
+edition = "2021"
+description = "kurwa: a read-only command line and terminal view of a kurwa-core store (stats, keys, values, search, verify)."
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "kurwa"
+path = "src/main.rs"
+
+[features]
+default = ["tui"]
+# The keyboard-only terminal view (`kurwa tui`).
+tui = ["dep:ratatui"]
+
+[dependencies]
+kurwa-core = { path = "../core" }
+clap = { version = "4", features = ["derive", "env"] }
+serde_json = "1"
+libc = "0.2"
+regex = "1"
+ratatui = { version = "0.29", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

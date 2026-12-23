@@ -1,0 +1,17 @@
+# The Rust workspace of the embedded edition (ADR 0004): the store core, its Node binding and the `kurwa` CLI.
+# native/kurwa_native is the NIF of the Elixir server and builds on its own.
+[workspace]
+resolver = "2"
+members = ["core", "bindings/node", "cli"]
+exclude = ["native/kurwa_native"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.bench]
+inherits = "release"
+strip = false

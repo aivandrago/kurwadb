@@ -1,0 +1,16 @@
+{
+  "name": "@kurwa/core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Embedded agent memory for Node: records with indexes, BM25 and vector search, TTL cache, fail-closed counters, hash-chained logs.",
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "index.d.ts", "kurwa.*.node"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "cargo build --release -p kurwa-node && node scripts/copy-addon.js",
+    "test": "node --test test/*.test.js"
+  }
+}

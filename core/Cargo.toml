@@ -1,0 +1,25 @@
+[package]
+name = "kurwa-core"
+version = "0.1.0"
+edition = "2021"
+description = "Embedded store for agent memory: typed records with secondary indexes, BM25 and vector search, TTL cache, fail-closed counters, hash-chained logs."
+license = "Apache-2.0"
+publish = false
+
+[features]
+default = ["embed"]
+# A static (model2vec) embedding model loaded from disk, so the host needs no embedding service.
+embed = ["dep:memmap2", "dep:serde_json", "dep:unicode-normalization"]
+
+[dependencies]
+sha2 = "0.10"
+crc32fast = "1"
+libc = "0.2"
+rust-stemmers = "1"
+memmap2 = { version = "0.9", optional = true }
+serde_json = { version = "1", optional = true }
+unicode-normalization = { version = "0.1", optional = true }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"

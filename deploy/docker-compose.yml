@@ -1,0 +1,100 @@
+# A three-node kurwadb cluster for a LAN: n=3, r=2, w=2, so every key lives
+# on all three and every request is answered by two. Every node is published
+# on its own host ports and any of them serves any request - there is no
+# balancer, a client picks a node. The dashboard is on every node's HTTP port,
+# http://HOST:24040/dashboard. Host ports and secrets come from .env next to
+# this file (see .env.example).
+#
+#     docker compose up -d --build
+#     docker compose --profile demo up -d     adds a load generator
+name: kurwadb
+
+x-node: &node
+  image: kurwadb:latest
+  restart: unless-stopped
+  environment: &env
+    # The password for every protocol (any user name).
+    KURWA_AUTH_TOKEN: ${KURWA_AUTH_TOKEN:?set KURWA_AUTH_TOKEN in .env}
+    # Erlang distribution between the nodes: the same cookie on all three.
+    RELEASE_COOKIE: ${KURWA_COOKIE:?set KURWA_COOKIE in .env}
+    KURWA_SEEDS: kurwadb@kurwadb,kurwadb@kurwadb2,kurwadb@kurwadb3
+    KURWA_N: "3"
+    KURWA_R: "2"
+    KURWA_W: "2"
+    # debug logs every query the SQL frontends receive
+    KURWA_LOG_LEVEL: ${KURWA_LOG_LEVEL:-notice}
+    # The address clients use, for the dashboard to show.
+    KURWA_PUBLIC_HOST: ${KURWA_PUBLIC_HOST:-}
+    # 1 puts the password in the dashboard's connection help, for anyone who
+    # can open the page.
+    KURWA_DASHBOARD_SHOW_PASSWORD: ${KURWA_DASHBOARD_SHOW_PASSWORD:-0}
+  volumes:
+    - ./procedures:/procedures:ro
+
+services:
+  kurwadb:
+    <<: *node
+    build:
+      context: ..
+      target: runtime
+    container_name: kurwadb
+    # The node name is kurwadb@<hostname>; a fixed one survives re-creation.
+    hostname: kurwadb
+    environment:
+      <<: *env
+      KURWA_PUBLIC_PORTS: mssql=${KURWA_HOST_MSSQL:-1433},pg=${KURWA_HOST_PG:-25432},mysql=${KURWA_HOST_MYSQL:-23306},resp=${KURWA_HOST_RESP:-26379},mongo=${KURWA_HOST_MONGO:-27117},http=${KURWA_HOST_HTTP:-24040}
+    ports:
+      - "${KURWA_HOST_MSSQL:-1433}:1433"
+      - "${KURWA_HOST_PG:-25432}:5432"
+      - "${KURWA_HOST_MYSQL:-23306}:3306"
+      - "${KURWA_HOST_RESP:-26379}:6379"
+      - "${KURWA_HOST_MONGO:-27117}:27017"
+      - "${KURWA_HOST_HTTP:-24040}:4040"
+    volumes:
+      - kurwadb-data:/data
+      - ./procedures:/procedures:ro
+
+  kurwadb2:
+    <<: *node
+    container_name: kurwadb2
+    hostname: kurwadb2
+    depends_on: [kurwadb]
+    environment:
+      <<: *env
+      KURWA_PUBLIC_PORTS: mssql=21434,pg=25433,mysql=23307,resp=26380,mongo=27118,http=24041
+    ports: ["21434:1433", "25433:5432", "23307:3306", "26380:6379", "27118:27017", "24041:4040"]
+    volumes:
+      - kurwadb2-data:/data
+      - ./procedures:/procedures:ro
+
+  kurwadb3:
+    <<: *node
+    container_name: kurwadb3
+    hostname: kurwadb3
+    depends_on: [kurwadb]
+    environment:
+      <<: *env
+      KURWA_PUBLIC_PORTS: mssql=21435,pg=25434,mysql=23308,resp=26381,mongo=27119,http=24042
+    ports: ["21435:1433", "25434:5432", "23308:3306", "26381:6379", "27119:27017", "24042:4040"]
+    volumes:
+      - kurwadb3-data:/data
+      - ./procedures:/procedures:ro
+
+  # Steady traffic for the dashboard: adds and reads over HTTP, spread over
+  # the three nodes. Only with --profile demo.
+  demo-load:
+    profiles: [demo]
+    image: curlimages/curl:8.11.1
+    container_name: kurwadb-demo-load
+    restart: unless-stopped
+    environment:
+      KURWA_AUTH_TOKEN: ${KURWA_AUTH_TOKEN}
+    volumes:
+      - ./demo-load.sh:/demo-load.sh:ro
+    entrypoint: ["/bin/sh", "/demo-load.sh"]
+    depends_on: [kurwadb, kurwadb2, kurwadb3]
+
+volumes:
+  kurwadb-data:
+  kurwadb2-data:
+  kurwadb3-data:
