@@ -9,7 +9,7 @@ path = "src/lib.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
-rustler = "0.36"
+rustler = "0.39"
 
 [profile.release]
 opt-level = 3
