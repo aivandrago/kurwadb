@@ -30,6 +30,10 @@ impl W {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
     }
+    pub fn u32(&mut self, v: u32) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
     pub fn f32(&mut self, v: f32) -> &mut Self {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
@@ -97,6 +101,9 @@ impl<'a> R<'a> {
     }
     pub fn u64(&mut self) -> Result<u64, Error> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    pub fn u32(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
     pub fn f32(&mut self) -> Result<f32, Error> {
         Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))

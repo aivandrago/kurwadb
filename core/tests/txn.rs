@@ -11,7 +11,7 @@ fn never() -> Options {
 }
 
 fn doc(body: &str, fields: &[(&str, Val)]) -> DocIn {
-    DocIn { body: body.as_bytes().to_vec(), fields: fields.iter().map(|(n, v)| (n.to_string(), v.clone())).collect(), ..Default::default() }
+    DocIn { body: body.as_bytes().to_vec(), fields: fields.iter().map(|(n, v)| ((*n).into(), v.clone())).collect(), ..Default::default() }
 }
 
 fn put(coll: &str, id: u64, d: DocIn) -> TxnOp {

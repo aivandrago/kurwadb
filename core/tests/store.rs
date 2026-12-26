@@ -9,7 +9,7 @@ fn opts() -> Options {
 fn doc(body: &str, fields: &[(&str, Val)], text: &str) -> DocIn {
     DocIn {
         body: body.as_bytes().to_vec(),
-        fields: fields.iter().map(|(n, v)| (n.to_string(), v.clone())).collect(),
+        fields: fields.iter().map(|(n, v)| ((*n).into(), v.clone())).collect(),
         text: if text.is_empty() { vec![] } else { vec![(1.0, text.to_string())] },
         ..Default::default()
     }

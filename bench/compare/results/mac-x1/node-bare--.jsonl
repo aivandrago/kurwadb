@@ -1,0 +1,5 @@
+{"run":1,"machine":"MacBook Air M4 (10 cores, 32 GB), Docker in a colima VM: 6 CPUs, 12 GB; containers 4 CPUs, 8 GB","engine":"node-bare","runtime":"node v22.24.0","rssMb":42.5859375,"threads":7,"idleCpuMs":0,"idleS":60}
+{"run":2,"machine":"MacBook Air M4 (10 cores, 32 GB), Docker in a colima VM: 6 CPUs, 12 GB; containers 4 CPUs, 8 GB","engine":"node-bare","runtime":"node v22.24.0","rssMb":42.59765625,"threads":7,"idleCpuMs":0,"idleS":0}
+{"run":3,"machine":"MacBook Air M4 (10 cores, 32 GB), Docker in a colima VM: 6 CPUs, 12 GB; containers 4 CPUs, 8 GB","engine":"node-bare","runtime":"node v22.24.0","rssMb":42.58203125,"threads":7,"idleCpuMs":0,"idleS":0}
+{"run":4,"machine":"MacBook Air M4 (10 cores, 32 GB), Docker in a colima VM: 6 CPUs, 12 GB; containers 4 CPUs, 8 GB","engine":"node-bare","runtime":"node v22.24.0","rssMb":42.58984375,"threads":7,"idleCpuMs":0,"idleS":0}
+{"run":5,"machine":"MacBook Air M4 (10 cores, 32 GB), Docker in a colima VM: 6 CPUs, 12 GB; containers 4 CPUs, 8 GB","engine":"node-bare","runtime":"node v22.24.0","rssMb":42.5859375,"threads":7,"idleCpuMs":0,"idleS":0}

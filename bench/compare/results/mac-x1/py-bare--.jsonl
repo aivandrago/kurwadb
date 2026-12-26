@@ -1,0 +1,5 @@
+{"run":1,"machine":"MacBook Air M4 (10 cores, 32 GB), Docker in a colima VM: 6 CPUs, 12 GB; containers 4 CPUs, 8 GB","engine": "py-bare", "runtime": "python 3.12.16", "rssMb": 24.52734375, "threads": 6, "idleCpuMs": 280, "idleS": 60}
+{"run":2,"machine":"MacBook Air M4 (10 cores, 32 GB), Docker in a colima VM: 6 CPUs, 12 GB; containers 4 CPUs, 8 GB","engine": "py-bare", "runtime": "python 3.12.16", "rssMb": 24.52734375, "threads": 6, "idleCpuMs": 10, "idleS": 0}
+{"run":3,"machine":"MacBook Air M4 (10 cores, 32 GB), Docker in a colima VM: 6 CPUs, 12 GB; containers 4 CPUs, 8 GB","engine": "py-bare", "runtime": "python 3.12.16", "rssMb": 24.5234375, "threads": 6, "idleCpuMs": 0, "idleS": 0}
+{"run":4,"machine":"MacBook Air M4 (10 cores, 32 GB), Docker in a colima VM: 6 CPUs, 12 GB; containers 4 CPUs, 8 GB","engine": "py-bare", "runtime": "python 3.12.16", "rssMb": 24.51171875, "threads": 6, "idleCpuMs": 0, "idleS": 0}
+{"run":5,"machine":"MacBook Air M4 (10 cores, 32 GB), Docker in a colima VM: 6 CPUs, 12 GB; containers 4 CPUs, 8 GB","engine": "py-bare", "runtime": "python 3.12.16", "rssMb": 24.52734375, "threads": 6, "idleCpuMs": 0, "idleS": 0}

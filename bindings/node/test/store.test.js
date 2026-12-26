@@ -96,6 +96,47 @@ test('chain hashes are the ones devops-operator computes', () => {
   assert.equal(s.chainLast('copy4').seq, 1);
 });
 
+test('chain rows read packed are the rows made in native code', () => {
+  const s = Store.open(dir(), { durability: 'never' });
+  const words = ['', 'a', 'é', '✓ check', '𝄞 clef', 'quote " \\ \n', '\u2028', 'x'.repeat(300)];
+  for (let i = 0; i < 700; i++) {
+    const w = (k) => words[(i * 7 + k) % words.length];
+    s.chainAppend('audit', { at: 1797695691048 + i * 13, task: i % 3 ? `T-${w(1)}` : null, actor: w(2), kind: `k.${w(3)}`, data: canonicalJson({ i, t: w(4), u: [w(5)] }) });
+  }
+  for (const [from, n] of [[1, 1], [1, 700], [401, 300], [690, 50], [700, 1], [701, 5], [0, 3], [250, 0]]) {
+    const packed = s.chainRead('audit', from, n);
+    const objects = s.chainReadObjects('audit', from, n).map((r) => ({ ...r, task: r.task ?? null }));
+    assert.deepEqual(packed, objects, `from ${from}, ${n}`);
+  }
+  const tail = s.chainRead('audit', 401, 300);
+  assert.equal(tail.length, 300);
+  assert.equal(tail[0].seq, 401);
+  for (const r of tail) assert.equal(r.hash, rowHash({ ...r, data: JSON.parse(r.data) }));
+  assert.equal(s.chainVerify('audit').ok, true);
+  assert.ok(Object.isFrozen(tail[0]));
+});
+
+test('chain reads from the window of newest rows are the rows in the store, while the chain grows', () => {
+  for (const chainCache of [0, 1, 64, 1024]) {
+    const s = Store.open(dir(), { durability: 'never', chainCache });
+    let x = 7;
+    const rnd = (m) => { x = (x * 1103515245 + 12345) % 2147483648; return x % m; };
+    for (let round = 0; round < 300; round++) {
+      const add = rnd(4) === 0 ? rnd(200) : rnd(5);
+      for (let i = 0; i < add; i++) {
+        const row = { at: 1797695691048 + round, task: i % 2 ? 'T-1' : null, actor: 'core', kind: 'k', data: canonicalJson({ round, i, s: 'ü'.repeat(rnd(3)) }) };
+        if (rnd(3) === 0) s.txn([{ chain: 'audit', row }]); else s.chainAppend('audit', row);
+      }
+      const last = s.chainLast('audit').seq;
+      const kind = rnd(4);
+      const n = [1, 20, 300, 1000][rnd(4)];
+      const from = kind === 0 ? Math.max(1, last - n + 1) : kind === 1 ? 1 + rnd(last + 3) : kind === 2 ? Math.max(1, last - rnd(80)) : last + 1;
+      const want = s.chainReadObjects('audit', from, n).map((r) => ({ ...r, task: r.task ?? null }));
+      assert.deepEqual(s.chainRead('audit', from, n), want, `cache ${chainCache}, round ${round}, from ${from}, ${n} of ${last}`);
+    }
+  }
+});
+
 test('embeddings, when a model directory is given', { skip: !process.env.KURWA_MODEL || !existsSync(process.env.KURWA_MODEL) }, () => {
   const s = Store.open(dir(), { durability: 'never' });
   const dim = s.loadEmbedder(process.env.KURWA_MODEL);
@@ -199,6 +240,182 @@ test('rings keep the newest records of each group', () => {
   for (const [id, c] of [[1, 'a'], [2, 'a'], [3, 'b'], [4, 'a']]) s.put('tele.poller_run', { id, body: '{}', fields: { component: c } });
   assert.deepEqual(s.ids('tele.poller_run'), [2, 3, 4]);
   assert.deepEqual(s.schema('tele.poller_run').keepLast, { by: ['component'], keep: 2 });
+  s.close();
+  rmSync(d, { recursive: true });
+});
+
+test('bodies read borrowed: getBodies, getJson, listIndexJson', () => {
+  const d = dir();
+  const s = Store.open(d, { durability: 'never' });
+  s.schemaSet('ev', { version: 1, indexes: [{ name: 'by_task', fields: ['task', 'seq'] }] });
+  s.put('ev', [1, 2, 3, 4].map((i) => ({ id: i, body: { seq: i, task: i % 2 ? 'a' : 'b', t: `é ${'x'.repeat(i)} ✓` }, fields: { task: i % 2 ? 'a' : 'b', seq: i } })));
+  s.put('ev', [{ id: 9, body: 'not json "é"', fields: {} }]);
+  assert.deepEqual(s.getBodies('ev', [4, 99, 9, 1]), [JSON.stringify({ seq: 4, task: 'b', t: 'é xxxx ✓' }), 'not json "é"', JSON.stringify({ seq: 1, task: 'a', t: 'é x ✓' })]);
+  assert.deepEqual(s.getJson('ev', [3, 99, 1]).map((b) => b.seq), [3, 1]);
+  assert.deepEqual(s.getJson('ev', []), []);
+  assert.deepEqual(s.listIndexJson('ev', { index: 'by_task', prefix: ['a'], gte: 2 }), [{ seq: 3, task: 'a', t: 'é xxx ✓' }]);
+  assert.deepEqual(s.listIndexJson('ev', { index: 'by_task', prefix: ['b'], desc: true }).map((b) => b.seq), [4, 2]);
+  assert.throws(() => s.listIndexJson('ev', { index: 'nope' }), /no index/);
+  s.close();
+  rmSync(d, { recursive: true });
+});
+
+test('JSON pages keep every character: Latin-1 as is, the rest as escapes; a collection without a field index', () => {
+  const d = dir();
+  const s = Store.open(d, { durability: 'never' });
+  s.schemaSet('ev', { version: 1, fieldIndex: false, coldBodies: true, indexes: [{ name: 'by_task', fields: ['task', 'seq'] }] });
+  assert.equal(s.schema('ev').fieldIndex, false);
+  const texts = ['plain', 'naïve café ÿ', 'вывод kubectl — готово', 'emoji 🚀 and 𝄞', 'quote " backslash \\ newline \n tab \t', 'mixed é ✓ \u2028 \u00a0', ''];
+  s.put('ev', texts.map((t, i) => ({ id: i + 1, body: { seq: i + 1, task: 'a', t }, fields: { task: 'a', seq: i + 1 } })));
+  assert.deepEqual(s.listIndexJson('ev', { index: 'by_task', prefix: ['a'] }).map((b) => b.t), texts);
+  assert.deepEqual(s.getJson('ev', [3, 4]).map((b) => b.t), texts.slice(2, 4));
+  // without a field index, list walks the records: the same answer
+  assert.deepEqual(s.list('ev', { field: 'task', eq: 'a' }), [1, 2, 3, 4, 5, 6, 7]);
+  s.compact();
+  assert.deepEqual(s.listIndexJson('ev', { index: 'by_task', prefix: ['a'], gte: 3, limit: 2 }).map((b) => b.t), texts.slice(2, 4));
+  // a page past one part (~48 kB) comes in several texts, joined in order; a body larger than a part is one part
+  const big = Array.from({ length: 300 }, (_, i) => ({ id: 100 + i, body: { seq: 100 + i, task: 'b', t: `${i % 7 ? 'x' : 'ж'}`.repeat(i === 150 ? 70_000 : 900) }, fields: { task: 'b', seq: 100 + i } }));
+  s.put('ev', big);
+  const page = s.listIndexJson('ev', { index: 'by_task', prefix: ['b'], limit: 1000 });
+  assert.deepEqual(page.map((b) => b.seq), big.map((b) => b.id));
+  assert.deepEqual(page.map((b) => b.t), big.map((b) => b.body.t));
+  assert.equal(s.n.listIndexJson('ev', { index: 'by_task', prefix: ['b'], limit: 1000 }).length > 3, true);
+  assert.deepEqual(s.listIndexJson('ev', { index: 'by_task', prefix: ['none'] }), []);
+  s.close();
+  rmSync(d, { recursive: true });
+});
+
+test('chain checkpoints: retention, signatures, verify', () => {
+  const d = dir();
+  let s = Store.open(d, { durability: 'never' });
+  for (let i = 1; i <= 30; i++) s.chainAppend('audit', { at: i, task: null, actor: 'a', kind: 'k', data: JSON.stringify({ i }) });
+  const all = s.chainRead('audit', 1, 100);
+  const key = Buffer.from('secret key bytes');
+  const c = s.chainCheckpoint('audit', 10, { keyId: 'k1', key });
+  assert.equal(c.seq, 10); assert.equal(c.rows, 10); assert.equal(c.hash, all[9].hash); assert.equal(c.keyId, 'k1');
+  assert.throws(() => s.chainCheckpoint('audit', 12, { keyId: 'k1' }), /keyId and key/);
+  assert.equal(s.chainFirst('audit'), 11);
+  assert.deepEqual(s.chainRead('audit', 1, 5).map((r) => r.seq), [11, 12, 13, 14, 15]);
+  let v = s.chainVerify('audit');
+  assert.equal(v.ok, true); assert.equal(v.from, 11); assert.equal(v.rows, 30); assert.equal(v.unchecked, 1);
+  assert.equal(s.chainVerify('audit', { k1: key }).unchecked, 0);
+  assert.equal(s.chainVerify('audit', { k1: Buffer.from('wrong') }).ok, false);
+  s.chainCheckpoint('audit', 25, { archive: true });
+  s.close();
+  s = Store.open(d);
+  assert.deepEqual(s.chainCheckpoints('audit').map((x) => [x.seq, x.rows]), [[10, 10], [25, 15]]);
+  assert.equal(s.chainCheckpoints('audit')[1].prev, c.id);
+  assert.deepEqual(s.chainRead('audit', 1, 100), all.slice(25));
+  v = s.chainVerify('audit', { k1: key });
+  assert.equal(v.ok, true); assert.equal(v.checkpoints, 2);
+  assert.ok(existsSync(join(d, 'chain-audit.000000000011-000000000025.arch')));
+  s.close();
+  rmSync(d, { recursive: true });
+});
+
+test('key sets: mark, get, first, delete, scan', () => {
+  const { setKeyHash } = require('..');
+  const d = dir();
+  let s = Store.open(d, { durability: 'never' });
+  assert.equal(s.setMark('fx.seen', 'gitea\u0000issue-1', { at: 100, exp: 200 }), true);
+  assert.equal(s.setMark('fx.seen', 'gitea\u0000issue-1', { at: 150, exp: 250 }), false);
+  assert.equal(s.setMark('fx.seen', 'gitea\u0000issue-1', { at: 250, exp: 350 }), true, 'expired by the caller clock');
+  assert.deepEqual(s.setGet('fx.seen', 'gitea\u0000issue-1'), { at: 250, exp: 350 });
+  assert.equal(s.setGet('fx.seen', 'nope'), undefined);
+  s.setPut('fx.deny', [{ key: 'repo:a', at: 1, val: 'frozen' }, { key: 'repo:b', at: 2, val: 'no' }]);
+  assert.deepEqual(s.setFirst('fx.deny', ['x', 'repo:b', 'repo:a'], 10), { key: 'repo:b', index: 1, at: 2, exp: 0, val: 'no' });
+  assert.equal(s.setDel('fx.deny', ['repo:a', 'zz']), 1);
+  assert.deepEqual(s.setScan('fx.deny'), [{ hash: setKeyHash('repo:b'), at: 2, exp: 0, val: 'no' }]);
+  assert.equal(s.stats().setKeys, 2);
+  s.close();
+  s = Store.open(d);
+  assert.equal(s.setCount('fx.deny'), 1);
+  assert.deepEqual(s.setGet('fx.seen', 'gitea\u0000issue-1'), { at: 250, exp: 350 });
+  s.close();
+  rmSync(d, { recursive: true });
+});
+
+test('cold bodies: bodies on disk read back the same', () => {
+  const d = dir();
+  let s = Store.open(d, { durability: 'never' });
+  s.schemaSet('ev', { version: 1, coldBodies: true, indexes: [{ name: 'by_seq', fields: ['seq'] }] });
+  assert.equal(s.schema('ev').coldBodies, true);
+  s.put('ev', Array.from({ length: 200 }, (_, i) => ({ id: i + 1, body: { seq: i + 1, t: 'é'.repeat(i) }, fields: { seq: i + 1 } })));
+  s.compact();
+  assert.ok(s.stats().coldBytes > 0);
+  assert.equal(s.stats().coldRamBytes, 0);
+  assert.deepEqual(s.getJson('ev', [5, 1]).map((b) => b.seq), [5, 1]);
+  assert.equal(JSON.parse(s.get('ev', 7).body).t, 'é'.repeat(6));
+  s.close();
+  s = Store.open(d);
+  assert.equal(s.listIndexJson('ev', { index: 'by_seq', gte: 199 }).length, 2);
+  s.close();
+  rmSync(d, { recursive: true });
+});
+
+test('filtered search: filter first gives the per-record answers (vector, text, hybrid)', () => {
+  const d = dir();
+  const s = Store.open(d, { durability: 'never' });
+  let x = 42;
+  const rnd = () => { x = (x * 1103515245 + 12345) % 2147483648; return x / 2147483648 - 0.5; };
+  const W = ['deploy', 'runner', 'nginx', 'helm', 'backup', 'alert', 'token', 'queue'];
+  const items = Array.from({ length: 2000 }, (_, i) => ({
+    id: i + 1, node: `n${Math.min(Math.floor(rnd() * 20 + 10), Math.floor(rnd() * 20 + 10)) - 10}`, at: Math.floor((rnd() + 0.5) * 1000),
+    text: Array.from({ length: 5 }, () => W[Math.floor((rnd() + 0.5) * W.length)]).join(' '), vector: Array.from({ length: 12 }, rnd),
+  }));
+  s.put('k', items.map((it) => ({ id: it.id, body: {}, text: it.text, vector: it.vector, fields: { node: it.node, at: it.at } })));
+  const byId = new Map(items.map((it) => [it.id, it]));
+  const ref = (q, pass) => s.search('k', { ...q, filters: undefined, k: 1 << 20 }).filter((h) => pass(byId.get(h.id))).slice(0, q.k).map((h) => h.id);
+  for (let r = 0; r < 30; r++) {
+    const node = `n${r % 22}`; const lo = (r * 37) % 900;
+    const v = Array.from({ length: 12 }, rnd);
+    const text = `${W[r % W.length]} ${W[(r * 3) % W.length]}`;
+    for (const [filters, pass] of [[{ node }, (it) => it.node === node], [{ at: { gte: lo, lt: lo + 100 } }, (it) => it.at >= lo && it.at < lo + 100], [{ node: [node, 'n0'] }, (it) => it.node === node || it.node === 'n0']]) {
+      for (const q of [{ vector: v, k: 10 }, { text, k: 10 }]) assert.deepEqual(s.search('k', { ...q, filters }).map((h) => h.id), ref(q, pass), JSON.stringify({ r, filters, q: Object.keys(q) }));
+    }
+    // hybrid: fused from the filtered lists, so its hits all pass the filter
+    const h = s.search('k', { text, vector: v, k: 10, filters: { node } });
+    assert.ok(h.every((x) => byId.get(x.id).node === node));
+  }
+  s.close();
+  rmSync(d, { recursive: true });
+});
+
+test('vector index: binary pre-filter past its line, exact on request, options, fusion depth, a graph only when asked', () => {
+  const d = dir();
+  let x = 3;
+  const rnd = () => ((x = (x * 1103515245 + 12345) % 2147483648) / 2147483648) - 0.5;
+  const centres = Array.from({ length: 40 }, () => Array.from({ length: 32 }, rnd));
+  const vec = (i) => centres[i % 40].map((c) => c + rnd() * 0.3);
+  const vs = Array.from({ length: 6000 }, (_, i) => vec(i));
+  let s = Store.open(d, { vectorIndex: { prefilterMin: 5000 } });
+  for (let i = 0; i < 6000; i += 500) s.put('v', vs.slice(i, i + 500).map((v, j) => ({ id: i + j + 1, body: {}, vector: v, text: `item ${i + j}`, fields: { node: `n${(i + j) % 4}` } })));
+  let st = s.stats();
+  assert.equal(st.prefilters, 1);
+  assert.equal(st.vectorGraphs, 0);
+  let hit = 0;
+  for (let i = 0; i < 100; i++) {
+    const q = vec(i * 7);
+    const got = s.search('v', { vector: q, k: 10 }).map((h) => h.id);
+    const want = new Set(s.search('v', { vector: q, k: 10, exact: true }).map((h) => h.id));
+    hit += got.filter((id) => want.has(id)).length;
+  }
+  assert.ok(hit / 1000 >= 0.95, `recall ${hit / 1000}`);
+  assert.ok(s.stats().prefilterRecall >= 0.95);
+  // fusionDepth 0: complete lists; a number: that depth
+  const a = s.search('v', { text: 'item', vector: vs[0], k: 5, fusionDepth: 0 });
+  const b = s.search('v', { text: 'item', vector: vs[0], k: 5, fusionDepth: 50 });
+  assert.equal(a.length, 5);
+  assert.equal(b.length, 5);
+  assert.throws(() => Store.open(join(d, 'x'), { vectorIndex: { m: 1 } }));
+  s.close();
+  // a graph only when asked; saved and read back
+  s = Store.open(d, { vectorIndex: { graphMin: 5000, prefilterMin: 0 } });
+  st = s.stats();
+  assert.equal(st.prefilters, 0);
+  assert.equal(st.vectorGraphs, 1);
+  assert.equal(st.graphNodes, 6000);
+  assert.equal(s.search('v', { vector: vs[9], k: 3, ef: 64 })[0].id, 10);
   s.close();
   rmSync(d, { recursive: true });
 });

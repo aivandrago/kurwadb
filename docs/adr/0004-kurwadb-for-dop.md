@@ -264,10 +264,13 @@ copy and every 6 hours: mean recall@10 of the store against SQLite, queries belo
 result or a chat answer cited (`F12`) that SQLite ranks in the top 10 for that task's text and the store does not.
 Health shows it beside the differences.
 
-**Audit reads stay on SQLite.** `/api/audit?last=N` now reads `ORDER BY seq DESC LIMIT N` (470–490 µs for 300 rows on a
-real file, was 14.6 ms reading the whole chain); the store's chain tail is 1.1–1.2 ms for the same, so it fails "not
-slower" and audit reads do not move. The chain in the store is still written beside SQLite: every row's hash and link
-checked as it is taken, appends 4.6× and a whole verification 13× faster than SQLite's.
+**Audit reads may move too (2026-12-25).** `/api/audit?last=N` reads `ORDER BY seq DESC LIMIT N` (447–493 µs for 300
+rows on a real file, was 14.6 ms reading the whole chain). The store's chain tail was 1.1–1.2 ms for the same (an
+object a row made in native code), so audit reads stayed on SQLite. With the rows packed across N-API and the newest
+rows kept by the binding (chain rows never change; PERFORMANCE.md "The audit tail, again") the same tail
+is 2 µs read again, 18–20 µs while the chain grows and 214–271 µs for the first read after an open, ×1 and ×10: "not
+slower" holds, and the audit part flips like the others (the chain is checked row by row as it is taken; appends
+4.6× and a whole verification 13× faster than SQLite's).
 
 **Reads move to the store** (a later pull request per part, behind the same flags) when, on a copy of the live data:
 the moved path is not slower than SQLite in any row it touches (§3, §5.1, and `bench/dop/real.js` on a real state
@@ -276,6 +279,16 @@ file), idle CPU stays at zero, memory stays within 15 MB over Node, a week of sh
 Health shows the date that week ends (`flipEligibleAt`: seven days after the copy or after the last difference).
 SQLite is then kept written for one more release, and `export-store` (the copy in reverse; chain rows keep their
 hashes) is the way back after it.
+
+**The read switch (built 2026-12-25, dop).** `DOP_STORE_READ=<parts>` (among the parts written double) moves a part's
+reads once that part had seven days since its copy and since its last difference (kept per part from now on; a
+difference recorded before counts for every part), and for knowledge while the search agreement holds. The store then
+answers, after it applied what the outbox holds (one indexed look a read; audit: the newest seq); SQLite is still
+written first and asked beside it at most once a kind every 2 s. A difference returns SQLite's answer and sends the
+part back to SQLite until dop starts again (and its week starts again); any error of the store returns SQLite's
+answer and stops the store as in the double write. Searches keep SQLite's ranking and quota checks stay on SQLite.
+Health shows "Reads from the store": the parts the store answers, the reads it answered, those that went back, and
+why a part is held. Rollback: unset `DOP_STORE_READ` (nothing to copy back).
 
 ### 5.5 Step 4 (design only): leases, claims, watches and more than one process
 

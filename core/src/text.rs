@@ -155,8 +155,24 @@ impl Index {
         self.free.push(s);
     }
 
+    /// The slot of a document (see `scores_in`).
+    pub fn slot_of(&self, id: u64) -> Option<u32> {
+        self.slot.get(&id).copied()
+    }
+
+    /// The number of slots (free ones included): the size of a mask for `scores_in`.
+    pub fn slots(&self) -> usize {
+        self.ids.len()
+    }
+
     /// BM25 scores (higher is better) of the documents that have any query term and pass `keep` (asked once a document).
     pub fn scores(&self, a: &Analyzer, query: &str, keep: &dyn Fn(u64) -> bool) -> Vec<(u64, f32)> {
+        self.scores_in(a, query, None, keep)
+    }
+
+    /// `scores`, only over the slots set in `mask` (a bitmap, 64 slots a word): postings of other documents are
+    /// skipped before they are scored, so a selective filter costs the postings walk and nothing more.
+    pub fn scores_in(&self, a: &Analyzer, query: &str, mask: Option<&[u64]>, keep: &dyn Fn(u64) -> bool) -> Vec<(u64, f32)> {
         let n = self.slot.len();
         if n == 0 {
             return vec![];
@@ -183,6 +199,11 @@ impl Index {
                 ((n as f32 - df + 0.5) / (df + 0.5) + 1.0).ln()
             };
             for &(s, f) in p {
+                if let Some(m) = mask {
+                    if m[(s >> 6) as usize] & (1u64 << (s & 63)) == 0 {
+                        continue;
+                    }
+                }
                 let dl = self.dl[s as usize];
                 let a = &mut acc[s as usize];
                 if *a == 0.0 {

@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use crate::{chain, now_ms, schema, CounterItem, Doc, DocIn, Error, Inner, Op, Val, FORMAT_V3};
+use crate::{chain, now_ms, schema, CounterItem, Doc, DocIn, Error, Inner, Name, Op, Val, FORMAT_V3};
 
 /// The id a put writes.
 #[derive(Clone, Debug, PartialEq)]
@@ -188,14 +188,14 @@ impl Inner {
 
     /// Move the unique keys of record `id` from its fields before this operation to `new` (None: deleted). Returns
     /// a message when a key is held by another live record.
-    fn claim(&self, uq: &mut Uniq, pending: &HashMap<(String, u64), Option<Vec<(String, Val)>>>, coll: &str, id: u64, new: Option<&[(String, Val)]>, now: i64) -> Result<Option<String>, Error> {
+    fn claim(&self, uq: &mut Uniq, pending: &HashMap<(String, u64), Option<Vec<(Name, Val)>>>, coll: &str, id: u64, new: Option<&[(Name, Val)]>, now: i64) -> Result<Option<String>, Error> {
         let sc = match uq.schemas.get(coll) {
             Some((s, _)) => s.as_ref(),
             None => self.schemas.get(coll),
         };
         let Some(sc) = sc.filter(|s| !s.unique.is_empty() || !s.indexes.is_empty()) else { return Ok(None) };
         let committed;
-        let old: Option<&[(String, Val)]> = match pending.get(&(coll.to_string(), id)) {
+        let old: Option<&[(Name, Val)]> = match pending.get(&(coll.to_string(), id)) {
             Some(p) => p.as_deref(),
             None => {
                 committed = self.colls.get(coll).and_then(|c| c.docs.get(&id)).map(|d| d.fields.clone());
@@ -243,7 +243,7 @@ impl Inner {
 
     /// Rings: in every group a put of this transaction went into, keep the newest `keep` records (by id) and delete
     /// the rest in the same frame.
-    fn trim_rings(&self, uq: &Uniq, pending: &mut HashMap<(String, u64), Option<Vec<(String, Val)>>>, wal: &mut Vec<Op>, now: i64) {
+    fn trim_rings(&self, uq: &Uniq, pending: &mut HashMap<(String, u64), Option<Vec<(Name, Val)>>>, wal: &mut Vec<Op>, now: i64) {
         let ring_of = |coll: &str| -> Option<schema::Ring> {
             match uq.schemas.get(coll) {
                 Some((s, _)) => s.as_ref().and_then(|s| s.keep_last.clone()),
@@ -303,7 +303,7 @@ impl Inner {
             Cond::Version { coll, id, version } => self.live(coll, *id, now).is_some_and(|d| d.version == *version),
             Cond::Exists { coll, id } => self.live(coll, *id, now).is_some(),
             Cond::Absent { coll, id } => self.live(coll, *id, now).is_none(),
-            Cond::FieldEq { coll, id, field, value } => self.live(coll, *id, now).is_some_and(|d| d.fields.iter().any(|(n, v)| n == field && v == value)),
+            Cond::FieldEq { coll, id, field, value } => self.live(coll, *id, now).is_some_and(|d| d.fields.iter().any(|(n, v)| **n == **field && v == value)),
             Cond::Counter { name, min, max } => {
                 if name.is_empty() {
                     return Err(Error::Invalid("a counter needs a name".into()));
@@ -358,7 +358,7 @@ impl Inner {
         }
         // what earlier operations of this transaction did to records (their fields, None: deleted), unique keys
         // (who holds them now, None: freed), schemas, counters and chains
-        let mut pending: HashMap<(String, u64), Option<Vec<(String, Val)>>> = HashMap::new();
+        let mut pending: HashMap<(String, u64), Option<Vec<(Name, Val)>>> = HashMap::new();
         let mut uq = Uniq::default();
         let mut counters: HashMap<String, (i64, i64)> = HashMap::new();
         let mut counter_order: Vec<String> = Vec::new();

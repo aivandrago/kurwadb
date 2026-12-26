@@ -13,9 +13,12 @@
 //! One process per directory (an exclusive lock); state is in memory, so reads take no I/O.
 
 pub mod chain;
+pub mod codes;
 #[cfg(feature = "embed")]
 pub mod embed;
 pub mod enc;
+pub mod hnsw;
+pub mod keyset;
 pub mod log;
 pub mod readonly;
 pub mod schema;
@@ -76,11 +79,46 @@ impl std::error::Error for Error {}
 
 // ------------------------------------------------------------------------------------------------ values
 
+/// A field name or a text value of a field. Shared: the store keeps one copy of each distinct name and text value
+/// (the records, the field index and the schema's indexes hold the same one), so a value repeated over many records
+/// costs one pointer each.
+pub type Name = Arc<str>;
+
 /// A value of an indexed field. Integers sort before strings.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Val {
     Int(i64),
-    Str(String),
+    Str(Name),
+}
+
+/// The distinct field names and text values of a store (see `Name`); a value no record holds any more is dropped at
+/// the next compaction.
+#[derive(Default)]
+pub(crate) struct Atoms(std::collections::HashSet<Name>);
+
+impl Atoms {
+    pub(crate) fn get(&mut self, s: &Name) -> Name {
+        match self.0.get(&**s) {
+            Some(a) => a.clone(),
+            None => {
+                self.0.insert(s.clone());
+                s.clone()
+            }
+        }
+    }
+    pub(crate) fn fields(&mut self, f: &mut [(Name, Val)]) {
+        for (n, v) in f.iter_mut() {
+            *n = self.get(n);
+            if let Val::Str(s) = v {
+                *s = self.get(s);
+            }
+        }
+    }
+    /// Drop the values only this table holds.
+    pub(crate) fn sweep(&mut self) {
+        self.0.retain(|a| Arc::strong_count(a) > 1);
+        self.0.shrink_to_fit();
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -88,7 +126,7 @@ pub struct DocIn {
     /// Opaque bytes (JSON in devops-operator).
     pub body: Vec<u8>,
     /// Indexed fields; a name may repeat (a set of values).
-    pub fields: Vec<(String, Val)>,
+    pub fields: Vec<(Name, Val)>,
     /// Weighted parts for full-text search, e.g. `[(2.0, heading), (1.0, text)]`.
     pub text: Vec<(f32, String)>,
     /// A vector for similarity; or `embed: true` and the store's model makes one from the text.
@@ -105,7 +143,7 @@ pub struct DocIn {
 pub struct Doc {
     pub id: u64,
     pub body: Vec<u8>,
-    pub fields: Vec<(String, Val)>,
+    pub fields: Vec<(Name, Val)>,
     pub text: Vec<(f32, String)>,
     /// The write sequence (`Stats::lsn`) of the write that last put this record: compare-and-set in `txn`.
     pub version: u64,
@@ -131,6 +169,27 @@ pub struct Query {
     pub k: usize,
     /// Vector hits below this cosine are dropped.
     pub min_cos: Option<f32>,
+    /// Text and vector together: how many of each side's best are fused (reciprocal rank fusion). None: the default
+    /// (`fusion_depth`); `Some(0)`: the complete lists (every match of either side).
+    pub fusion_depth: Option<usize>,
+    /// Score every vector (a full scan) even when the collection has a vector graph: the exact answer.
+    pub exact: bool,
+    /// Candidates kept by a graph search (default `IndexOptions::params.ef_search`; at least k).
+    pub ef: Option<usize>,
+}
+
+/// Below this many records a hybrid search fuses the complete lists by default (the answers of every release before
+/// 2026-12-26, and cheap at that size); at and above it each side's best `max(4 k, 50)`.
+pub const FUSION_COMPLETE_MAX: usize = 5000;
+
+/// The default number of each side's best fused by a hybrid search over `records` records (`Query::fusion_depth`);
+/// `usize::MAX`: the complete lists.
+pub fn fusion_depth(k: usize, records: usize) -> usize {
+    if records < FUSION_COMPLETE_MAX {
+        usize::MAX
+    } else {
+        k.saturating_mul(4).max(50)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -202,6 +261,150 @@ pub struct Stats {
     pub lsn: u64,
     /// The store has used a phase-3 feature (transactions…) and writes the snapshot format that keeps versions.
     pub v3: bool,
+    /// Bytes of the body segment (bodies of `cold_bodies` collections on disk, memory-mapped).
+    pub cold_bytes: u64,
+    /// Bytes of bodies of `cold_bodies` collections written since the last compaction (still in memory).
+    pub cold_ram_bytes: u64,
+    /// Entries of all key sets.
+    pub set_keys: u64,
+    /// Collections with a vector graph (ADR 0020), and the vectors in their graphs.
+    pub vector_graphs: usize,
+    pub graph_nodes: usize,
+    /// Bytes held by the vectors of all collections and their graphs.
+    pub vector_bytes: u64,
+    /// Collections whose graph answers searches now (its measured recall holds), and the lowest measured recall@10 of
+    /// any graph (1.0 when no graph has been measured yet).
+    pub graphs_used: usize,
+    pub graph_recall: f32,
+    /// Collections whose graph was dropped for a measured recall below the line (built again at twice the size).
+    pub graphs_parked: usize,
+    /// Collections whose binary pre-filter is on, and the lowest measured recall@10 of any (1.0 before a measurement).
+    pub prefilters: usize,
+    pub prefilter_recall: f32,
+}
+
+// ------------------------------------------------------------------------------------------------ search helpers
+
+/// The best `n` of (id, score) pairs: highest score first, then lowest id — the order of a full sort, cut at `n`.
+struct TopK {
+    n: usize,
+    heap: std::collections::BinaryHeap<Worst>,
+    /// Everything, when there is no limit (sorted once at the end: cheaper than a heap of all of it).
+    all: Vec<(u64, f32)>,
+}
+
+/// Ordered so that the heap's root is the worst entry kept (lowest score, then highest id).
+#[derive(PartialEq)]
+struct Worst(f32, u64);
+impl Eq for Worst {}
+impl PartialOrd for Worst {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Worst {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        o.0.total_cmp(&self.0).then(self.1.cmp(&o.1))
+    }
+}
+
+impl TopK {
+    fn new(n: usize) -> Self {
+        TopK { n, heap: std::collections::BinaryHeap::with_capacity(n.min(4096) + 1), all: Vec::new() }
+    }
+    #[inline]
+    fn push(&mut self, id: u64, s: f32) {
+        if self.n == usize::MAX {
+            self.all.push((id, s));
+        } else if self.heap.len() < self.n {
+            self.heap.push(Worst(s, id));
+        } else if let Some(mut w) = self.heap.peek_mut() {
+            if Worst(s, id) < *w {
+                *w = Worst(s, id);
+            }
+        }
+    }
+    /// The lowest score kept, once `n` are kept.
+    #[allow(dead_code)]
+    fn floor(&self) -> Option<f32> {
+        (self.heap.len() >= self.n).then(|| self.heap.peek().map(|w| w.0)).flatten()
+    }
+    fn into_sorted(mut self) -> Vec<(u64, f32)> {
+        if self.n == usize::MAX {
+            top_n(&mut self.all, usize::MAX);
+            return self.all;
+        }
+        self.heap.into_sorted_vec().into_iter().map(|w| (w.1, w.0)).collect()
+    }
+}
+
+/// Sort (score descending, id ascending) and keep the first `n`, without sorting what is cut.
+fn top_n(v: &mut Vec<(u64, f32)>, n: usize) {
+    let cmp = |a: &(u64, f32), b: &(u64, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    if n < v.len() {
+        v.select_nth_unstable_by(n, cmp);
+        v.truncate(n);
+    }
+    v.sort_unstable_by(cmp);
+}
+
+/// The ids that can pass a search's filters, from the field index: ascending, deduplicated. Once one filter has given
+/// its ids, a later filter with more than 8 times as many index entries is not worth reading and is left to the
+/// per-record check. The flag is true when every filter was answered by the index (the ids pass all of them).
+fn candidates(idx: &BTreeSet<(Name, Val, u64)>, filters: &[Filter]) -> Option<(Vec<u64>, bool)> {
+    let mut sets: Vec<Vec<u64>> = Vec::new();
+    let mut all = true;
+    let mut cap = usize::MAX;
+    'f: for f in filters {
+        let mut ids: Vec<u64> = Vec::new();
+        let ranges: Vec<(Bound<(Name, Val, u64)>, Bound<(Name, Val, u64)>)> = match f {
+            Filter::In(n, vals) => {
+                let n: Name = n.as_str().into();
+                vals.iter().map(|v| (Bound::Included((n.clone(), v.clone(), 0)), Bound::Included((n.clone(), v.clone(), u64::MAX)))).collect()
+            }
+            Filter::Range(n, lo, hi) => {
+                let nm: Name = n.as_str().into();
+                let lo_b = Bound::Included((nm.clone(), lo.clone().unwrap_or(Val::Int(i64::MIN)), 0));
+                let hi_b = match hi {
+                    Some(h) => Bound::Excluded((nm.clone(), h.clone(), 0)),
+                    None => Bound::Excluded((format!("{n}\u{0}").into(), Val::Int(i64::MIN), 0)),
+                };
+                vec![(lo_b, hi_b)]
+            }
+        };
+        for (lo, hi) in ranges {
+            if matches!((&lo, &hi), (Bound::Included(a), Bound::Excluded(b)) if a >= b) {
+                continue;
+            }
+            for (_, _, id) in idx.range((lo, hi)) {
+                ids.push(*id);
+                if ids.len() > cap {
+                    all = false;
+                    continue 'f;
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        cap = cap.min(ids.len().saturating_mul(8).max(64));
+        sets.push(ids);
+    }
+    if sets.is_empty() {
+        return None;
+    }
+    sets.sort_by_key(|s| s.len());
+    let mut it = sets.into_iter();
+    let mut acc = it.next().unwrap();
+    for s in it {
+        let mut j = 0;
+        acc.retain(|id| {
+            while j < s.len() && s[j] < *id {
+                j += 1;
+            }
+            j < s.len() && s[j] == *id
+        });
+    }
+    Some((acc, all))
 }
 
 // ------------------------------------------------------------------------------------------------ state
@@ -209,7 +412,7 @@ pub struct Stats {
 #[derive(Default)]
 struct Coll {
     docs: HashMap<u64, Doc>,
-    idx: BTreeSet<(String, Val, u64)>,
+    idx: BTreeSet<(Name, Val, u64)>,
     fts: text::Index,
     vec: vector::Flat,
     /// The unique indexes of the collection's schema (key → record id), in the order of `Schema::unique`.
@@ -220,6 +423,9 @@ struct Coll {
     ring: BTreeSet<(Vec<Val>, u64)>,
     /// The records that expire: (expires_at, id).
     ttl: BTreeSet<(i64, u64)>,
+    /// Records whose body is in the body segment (`schema.cold_bodies`): id → (offset, length); their `Doc::body`
+    /// is empty.
+    cold: HashMap<u64, (u64, u32)>,
 }
 
 impl Coll {
@@ -257,8 +463,8 @@ impl<'a> Compiled<'a> {
         self.ins.is_empty() && self.ranges.is_empty()
     }
     fn matches(&self, d: &Doc) -> bool {
-        self.ins.iter().all(|(name, vals)| d.fields.iter().any(|(n, v)| n == name && vals.contains(v)))
-            && self.ranges.iter().all(|(name, lo, hi)| d.fields.iter().any(|(n, v)| n == name && lo.map_or(true, |l| v >= l) && hi.map_or(true, |h| v < h)))
+        self.ins.iter().all(|(name, vals)| d.fields.iter().any(|(n, v)| &**n == *name && vals.contains(v)))
+            && self.ranges.iter().all(|(name, lo, hi)| d.fields.iter().any(|(n, v)| &**n == *name && lo.map_or(true, |l| v >= l) && hi.map_or(true, |h| v < h)))
     }
 }
 
@@ -287,6 +493,10 @@ enum Op {
     SeqSet { name: String, value: u64 },
     /// A migration ran (in the same frame as its writes).
     Migrated { name: String, version: u32, at: i64 },
+    /// A key of a key set (by its hash) is put.
+    SetPut { set: String, h: u128, at: i64, exp: i64, val: Option<String> },
+    SetDel { set: String, h: u128 },
+    SetDrop { set: String },
 }
 
 /// The snapshot and frame format a store writes once it has used a phase-3 feature.
@@ -305,7 +515,7 @@ fn put_val(w: &mut W, v: &Val) {
 fn get_val(r: &mut R) -> Result<Val, Error> {
     match r.u8()? {
         0 => Ok(Val::Int(r.i64()?)),
-        1 => Ok(Val::Str(r.str()?)),
+        1 => Ok(Val::Str(r.str()?.into())),
         _ => Err(Error::Corrupt("bad value tag".into())),
     }
 }
@@ -369,6 +579,15 @@ fn encode_ops(ops: &[Op]) -> Vec<u8> {
             Op::Migrated { name, version, at } => {
                 w.u8(11).str(name).uv(*version as u64).i64(*at);
             }
+            Op::SetPut { set, h, at, exp, val } => {
+                w.u8(12).str(set).raw(&h.to_be_bytes()).i64(*at).i64(*exp).opt_str(val.as_deref());
+            }
+            Op::SetDel { set, h } => {
+                w.u8(13).str(set).raw(&h.to_be_bytes());
+            }
+            Op::SetDrop { set } => {
+                w.u8(14).str(set);
+            }
             Op::SchemaSet { coll, schema: sc } => {
                 w.u8(8).str(coll);
                 match sc {
@@ -399,7 +618,7 @@ fn decode_ops(b: &[u8]) -> Result<Vec<Op>, Error> {
                 let nf = r.uv()? as usize;
                 let mut fields = Vec::with_capacity(nf.min(1024));
                 for _ in 0..nf {
-                    let name = r.str()?;
+                    let name: Name = r.str()?.into();
                     fields.push((name, get_val(&mut r)?));
                 }
                 let stored = r.u8()? == 1;
@@ -440,6 +659,9 @@ fn decode_ops(b: &[u8]) -> Result<Vec<Op>, Error> {
             }
             10 => Op::SeqSet { name: r.str()?, value: r.u64()? },
             11 => Op::Migrated { name: r.str()?, version: r.uv()? as u32, at: r.i64()? },
+            12 => Op::SetPut { set: r.str()?, h: u128::from_be_bytes(r.take(16)?.try_into().unwrap()), at: r.i64()?, exp: r.i64()?, val: r.opt_str()? },
+            13 => Op::SetDel { set: r.str()?, h: u128::from_be_bytes(r.take(16)?.try_into().unwrap()) },
+            14 => Op::SetDrop { set: r.str()? },
             7 => Op::ChainRow { stream: r.str()?, row: chain::decode(r.bytes()?)? },
             15 => {
                 let v = r.uv()?;
@@ -472,6 +694,8 @@ struct Inner {
     seqs: BTreeMap<String, u64>,
     /// Migrations that ran: name → (version, when).
     migrations: BTreeMap<String, (u32, i64)>,
+    /// Key sets (`seen`, `once_post`, `deny`…) by name.
+    sets: BTreeMap<String, keyset::KeySet>,
     analyzer: text::Analyzer,
     #[cfg(feature = "embed")]
     embedder: Option<embed::Embedder>,
@@ -486,12 +710,80 @@ struct Inner {
     lsn: u64,
     /// A phase-3 feature was used: snapshots are written as `KWS3` (with versions), never as `KWS2` again.
     v3: bool,
+    /// The body segment of this generation (bodies of `cold_bodies` collections), mapped read-only.
+    seg: Option<BodySeg>,
+    /// Bytes of bodies of `cold_bodies` collections held in memory (written since the segment was made).
+    cold_ram: u64,
+    /// One copy of each field name and text value (see `Name`).
+    atoms: Atoms,
+    /// When collections get a vector graph (ADR 0020), for every collection.
+    vopts: vector::IndexOptions,
+}
+
+/// An immutable file of record bodies written at a compaction (`bodies-<gen>.seg`: magic `KBS1`, the generation,
+/// then the bodies back to back; its length and CRC-32 are in the snapshot). Never written in place or truncated: a
+/// compaction writes the next one and unlinks this one, so a reader that has it mapped keeps a valid map.
+struct BodySeg {
+    map: memmap2::Mmap,
+}
+
+impl BodySeg {
+    fn get(&self, off: u64, len: u32) -> &[u8] {
+        self.map.get(off as usize..off as usize + len as usize).unwrap_or(&[])
+    }
+}
+
+const SEG_MAGIC: &[u8; 4] = b"KBS1";
+const SEG_HEADER: u64 = 12;
+
+fn seg_name(gen: u64) -> String {
+    format!("bodies-{gen:08}.seg")
+}
+
+static COLD_DELTA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(4 << 20);
+
+/// A compaction runs when this many bytes of bodies of `cold_bodies` collections are held in memory (default 4 MiB),
+/// so they move to the segment; tests set a small value.
+#[doc(hidden)]
+pub fn set_cold_delta(bytes: u64) {
+    COLD_DELTA.store(bytes.max(1), Ordering::Relaxed);
+}
+
+/// Map a body segment and check it against the length and CRC the snapshot gives (read in 1 MiB steps, not through
+/// the map, so the check leaves no pages of the map resident).
+fn open_seg(path: &Path, gen: u64, len: u64, crc: u32) -> Result<BodySeg, Error> {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
+    let flen = f.metadata().map_err(|e| Error::io(path, e))?.len();
+    if flen != len || len < SEG_HEADER {
+        return Err(Error::Corrupt(format!("{}: {flen} bytes where the snapshot says {len}", path.display())));
+    }
+    let mut h = crc32fast::Hasher::new();
+    let mut buf = vec![0u8; (1 << 20).min(len as usize)];
+    let mut pos = 0u64;
+    while pos < len {
+        let n = ((len - pos) as usize).min(buf.len());
+        f.read_exact_at(&mut buf[..n], pos).map_err(|e| Error::io(path, e))?;
+        if pos == 0 && (&buf[0..4] != SEG_MAGIC || u64::from_le_bytes(buf[4..12].try_into().unwrap()) != gen) {
+            return Err(Error::Corrupt(format!("{}: not the body segment of generation {gen}", path.display())));
+        }
+        h.update(&buf[..n]);
+        pos += n as u64;
+    }
+    if h.finalize() != crc {
+        return Err(Error::Corrupt(format!("{}: checksum does not match", path.display())));
+    }
+    // Safety: the file is never written in place or truncated (a compaction writes a new one and unlinks this one).
+    let map = unsafe { memmap2::Mmap::map(&f) }.map_err(|e| Error::io(path, e))?;
+    let _ = map.advise(memmap2::Advice::Random);
+    Ok(BodySeg { map })
 }
 
 impl Inner {
     fn apply(&mut self, op: Op) {
         match op {
             Op::Put { coll, mut doc, index, vector } => {
+                self.atoms.fields(&mut doc.fields);
                 let sc = self.schemas.get(&coll);
                 let c = self.colls.entry(coll).or_default();
                 if let Some(sc) = sc {
@@ -528,19 +820,32 @@ impl Inner {
                         }
                     }
                 }
+                let cold = sc.is_some_and(|s| s.cold_bodies);
+                let fidx = !sc.is_some_and(|s| s.no_field_index);
+                let was_cold = c.cold.remove(&doc.id).is_some();
                 if let Some(old) = c.docs.remove(&doc.id) {
                     if old.expires_at != 0 {
                         c.ttl.remove(&(old.expires_at, doc.id));
                     }
-                    for (n, v) in old.fields {
-                        c.idx.remove(&(n, v, doc.id));
+                    if cold && !was_cold {
+                        self.cold_ram = self.cold_ram.saturating_sub(old.body.len() as u64);
                     }
+                    if fidx {
+                        for (n, v) in old.fields {
+                            c.idx.remove(&(n, v, doc.id));
+                        }
+                    }
+                }
+                if cold {
+                    self.cold_ram += doc.body.len() as u64;
                 }
                 if doc.expires_at != 0 {
                     c.ttl.insert((doc.expires_at, doc.id));
                 }
-                for (n, v) in &doc.fields {
-                    c.idx.insert((n.clone(), v.clone(), doc.id));
+                if fidx {
+                    for (n, v) in &doc.fields {
+                        c.idx.insert((n.clone(), v.clone(), doc.id));
+                    }
                 }
                 if index.is_empty() {
                     c.fts.remove(doc.id);
@@ -552,6 +857,9 @@ impl Inner {
                 doc.version = self.lsn;
                 match vector {
                     Some(v) => {
+                        if c.vec.options() != &self.vopts {
+                            c.vec.set_options(self.vopts.clone());
+                        }
                         if c.vec.put(doc.id, &v).is_err() {
                             c.vec.remove(doc.id);
                         }
@@ -580,9 +888,13 @@ impl Inner {
                             }
                         }
                     }
+                    let was_cold = c.cold.remove(&id).is_some();
                     if let Some(old) = c.docs.remove(&id) {
                         if old.expires_at != 0 {
                             c.ttl.remove(&(old.expires_at, id));
+                        }
+                        if !was_cold && sc.is_some_and(|s| s.cold_bodies) {
+                            self.cold_ram = self.cold_ram.saturating_sub(old.body.len() as u64);
                         }
                         for (n, v) in old.fields {
                             c.idx.remove(&(n, v, id));
@@ -593,7 +905,12 @@ impl Inner {
                 }
             }
             Op::Drop { coll } => {
-                self.colls.remove(&coll);
+                if let Some(c) = self.colls.remove(&coll) {
+                    if self.schemas.get(&coll).is_some_and(|s| s.cold_bodies) {
+                        let ram: u64 = c.docs.values().filter(|d| !c.cold.contains_key(&d.id)).map(|d| d.body.len() as u64).sum();
+                        self.cold_ram = self.cold_ram.saturating_sub(ram);
+                    }
+                }
             }
             Op::CacheSet { key, val, exp } => {
                 self.cache.insert(key, (val, exp));
@@ -614,8 +931,40 @@ impl Inner {
             Op::Migrated { name, version, at } => {
                 self.migrations.insert(name, (version, at));
             }
+            Op::SetPut { set, h, at, exp, val } => {
+                self.sets.entry(set).or_default().m.insert(h, keyset::Entry { at, exp, val: val.map(String::into_boxed_str) });
+            }
+            Op::SetDel { set, h } => {
+                if let Some(s) = self.sets.get_mut(&set) {
+                    s.m.remove(&h);
+                }
+            }
+            Op::SetDrop { set } => {
+                self.sets.remove(&set);
+            }
             Op::SchemaSet { coll, schema: sc } => {
+                let was = self.schemas.get(&coll).is_some_and(|s| s.cold_bodies);
+                let had_fidx = !self.schemas.get(&coll).is_some_and(|s| s.no_field_index);
+                let fidx = !sc.as_ref().is_some_and(|s| s.no_field_index);
+                let now_cold = sc.as_ref().is_some_and(|s| s.cold_bodies);
                 let c = self.colls.entry(coll.clone()).or_default();
+                if was && !now_cold {
+                    // bodies come back into memory from the segment
+                    for (id, (off, len)) in c.cold.drain() {
+                        if let (Some(d), Some(seg)) = (c.docs.get_mut(&id), self.seg.as_ref()) {
+                            d.body = seg.get(off, len).to_vec();
+                        }
+                    }
+                    let ram: u64 = c.docs.values().map(|d| d.body.len() as u64).sum();
+                    self.cold_ram = self.cold_ram.saturating_sub(ram);
+                } else if !was && now_cold {
+                    self.cold_ram += c.docs.values().map(|d| d.body.len() as u64).sum::<u64>();
+                }
+                if had_fidx && !fidx {
+                    c.idx = BTreeSet::new();
+                } else if !had_fidx && fidx {
+                    c.idx = c.docs.values().flat_map(|d| d.fields.iter().map(move |(n, v)| (n.clone(), v.clone(), d.id))).collect();
+                }
                 match sc {
                     Some(sc) => {
                         c.uniq = schema::build_unique(&sc, &c.docs);
@@ -724,7 +1073,7 @@ impl Inner {
                 self.group_dirty = true;
             }
         }
-        if self.wal.as_ref().map_or(0, |w| w.len) > self.opts.compact_bytes {
+        if self.wal.as_ref().map_or(0, |w| w.len) > self.opts.compact_bytes || self.cold_ram > COLD_DELTA.load(Ordering::Relaxed) {
             self.compact()?;
         }
         Ok(wake)
@@ -732,7 +1081,7 @@ impl Inner {
 
     /// The whole state: cache and counters as operations, each collection with its records and its saved indexes
     /// (so opening does not tokenize or embed again).
-    fn snapshot(&self, gen: u64, now: i64) -> Vec<u8> {
+    fn snapshot(&self, gen: u64, now: i64) -> Snap {
         let mut ops = Vec::new();
         for (k, (v, exp)) in &self.cache {
             if *exp == 0 || *exp > now {
@@ -750,16 +1099,53 @@ impl Inner {
         for (n, (version, at)) in &self.migrations {
             ops.push(Op::Migrated { name: n.clone(), version: *version, at: *at });
         }
+        for (n, set) in &self.sets {
+            let mut hs: Vec<(&u128, &keyset::Entry)> = set.m.iter().collect();
+            hs.sort_by_key(|x| *x.0);
+            for (h, e) in hs {
+                ops.push(Op::SetPut { set: n.clone(), h: *h, at: e.at, exp: e.exp, val: e.val.as_deref().map(str::to_string) });
+            }
+        }
         let mut names: Vec<&String> = self.schemas.keys().collect();
         names.sort();
         for n in names {
             ops.push(Op::SchemaSet { coll: n.clone(), schema: Some(self.schemas[n].clone()) });
         }
-        let v3 = self.v3;
+        // a collection with a vector graph writes `KWS5` (the `KWS3` layout, flags, and each graph after its vectors)
+        let v5 = self.colls.values().any(|c| c.vec.has_graph_state());
+        let v3 = self.v3 || v5;
+        // a store with a `cold_bodies` collection writes `KWS4`: their bodies go to the segment of this generation
+        let v4 = v3 && self.schemas.values().any(|s| s.cold_bodies);
+        let mut seg = W::default();
+        let mut locs = Vec::new();
+        if v4 {
+            seg.raw(SEG_MAGIC).u64(gen);
+            for (name, c) in &self.colls {
+                if !self.schemas.get(name).is_some_and(|s| s.cold_bodies) {
+                    continue;
+                }
+                let mut ids: Vec<&u64> = c.docs.keys().collect();
+                ids.sort();
+                let mut l = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let b = self.body_bytes(c, &c.docs[id]);
+                    l.push((*id, seg.0.len() as u64, b.len() as u32));
+                    seg.raw(b);
+                }
+                locs.push((name.clone(), l));
+            }
+        }
+        let cold: HashMap<&str, HashMap<u64, (u64, u32)>> = locs.iter().map(|(n, l)| (n.as_str(), l.iter().map(|(i, o, n)| (*i, (*o, *n))).collect())).collect();
         let mut w = W::default();
-        w.raw(if v3 { SNAP_MAGIC_V3 } else { SNAP_MAGIC }).u64(gen);
+        w.raw(if v5 { SNAP_MAGIC_V5 } else if v4 { SNAP_MAGIC_V4 } else if v3 { SNAP_MAGIC_V3 } else { SNAP_MAGIC }).u64(gen);
         if v3 {
             w.u64(self.lsn);
+        }
+        if v5 {
+            w.u32(v4 as u32 | 2);
+        }
+        if v4 {
+            w.u64(seg.0.len() as u64).u32(crc32fast::hash(&seg.0));
         }
         w.bytes(&encode_ops(&ops));
         let mut names: Vec<&String> = self.colls.keys().collect();
@@ -767,7 +1153,12 @@ impl Inner {
         w.uv(names.len() as u64);
         for name in names {
             let c = &self.colls[name];
-            w.str(name).uv(c.docs.len() as u64);
+            let cl = cold.get(name.as_str());
+            w.str(name);
+            if v4 {
+                w.u8(cl.is_some() as u8);
+            }
+            w.uv(c.docs.len() as u64);
             let mut ids: Vec<&u64> = c.docs.keys().collect();
             ids.sort();
             for id in ids {
@@ -776,7 +1167,15 @@ impl Inner {
                 if v3 {
                     w.uv(d.version).i64(d.expires_at);
                 }
-                w.bytes(&d.body).uv(d.fields.len() as u64);
+                match cl.and_then(|m| m.get(&d.id)) {
+                    Some((off, len)) => {
+                        w.uv(*off).uv(*len as u64);
+                    }
+                    None => {
+                        w.bytes(&d.body);
+                    }
+                }
+                w.uv(d.fields.len() as u64);
                 for (n, v) in &d.fields {
                     w.str(n);
                     put_val(&mut w, v);
@@ -788,14 +1187,19 @@ impl Inner {
             }
             c.fts.encode(&mut w);
             c.vec.encode(&mut w);
+            if v5 {
+                c.vec.encode_graph(&mut w);
+            }
         }
         let crc = crc32fast::hash(&w.0);
         w.raw(&crc.to_le_bytes());
-        w.0
+        Snap { bytes: w.0, seg: v4.then_some(seg.0), locs }
     }
 
     fn load_snapshot(&mut self, b: &[u8], path: &Path) -> Result<(), Error> {
-        let v3 = b.len() >= 16 && &b[0..4] == SNAP_MAGIC_V3;
+        let v5 = b.len() >= 16 && &b[0..4] == SNAP_MAGIC_V5;
+        let mut v4 = b.len() >= 16 && &b[0..4] == SNAP_MAGIC_V4;
+        let v3 = v5 || v4 || (b.len() >= 16 && &b[0..4] == SNAP_MAGIC_V3);
         if b.len() < 16 || (&b[0..4] != SNAP_MAGIC && !v3) {
             return Err(Error::Corrupt(format!("{}: not a snapshot of this version", path.display())));
         }
@@ -809,6 +1213,19 @@ impl Inner {
             self.lsn = r.u64()?;
             self.v3 = true;
         }
+        if v5 {
+            let flags = r.u32()?;
+            if flags & !3 != 0 || flags & 2 == 0 {
+                return Err(Error::Corrupt(format!("{}: snapshot flags {flags:#x} not known to this build", path.display())));
+            }
+            v4 = flags & 1 != 0;
+        }
+        if v4 {
+            let (len, crc) = (r.u64()?, r.u32()?);
+            let sp = path.parent().unwrap_or(Path::new(".")).join(seg_name(self.gen));
+            self.seg = Some(open_seg(&sp, self.gen, len, crc)?);
+        }
+        let seg_len = self.seg.as_ref().map_or(0, |s| s.map.len() as u64);
         for op in decode_ops(r.bytes()?)? {
             self.apply(op);
         }
@@ -816,18 +1233,28 @@ impl Inner {
         for _ in 0..nc {
             let name = r.str()?;
             let mut c = Coll::default();
+            let fidx = !self.schemas.get(&name).is_some_and(|s| s.no_field_index);
+            let is_cold = v4 && r.u8()? == 1;
             let nd = r.uv()? as usize;
             c.docs.reserve(nd.min(1 << 24));
             for _ in 0..nd {
                 let id = r.u64()?;
                 let (version, expires_at) = if v3 { (r.uv()?, r.i64()?) } else { (0, 0) };
-                let body = r.bytes()?.to_vec();
+                let body = if is_cold {
+                    let (off, len) = (r.uv()?, r.uv()?);
+                    if off < SEG_HEADER || off + len > seg_len || len > u32::MAX as u64 {
+                        return Err(Error::Corrupt(format!("{}: a body outside its segment", path.display())));
+                    }
+                    c.cold.insert(id, (off, len as u32));
+                    Vec::new()
+                } else {
+                    r.bytes()?.to_vec()
+                };
                 let nf = r.uv()? as usize;
                 let mut fields = Vec::with_capacity(nf.min(1024));
                 for _ in 0..nf {
-                    let n = r.str()?;
+                    let n: Name = r.str()?.into();
                     let v = get_val(&mut r)?;
-                    c.idx.insert((n.clone(), v.clone(), id));
                     fields.push((n, v));
                 }
                 let nt = r.uv()? as usize;
@@ -839,10 +1266,19 @@ impl Inner {
                 if expires_at != 0 {
                     c.ttl.insert((expires_at, id));
                 }
+                self.atoms.fields(&mut fields);
+                if fidx {
+                    for (n, v) in &fields {
+                        c.idx.insert((n.clone(), v.clone(), id));
+                    }
+                }
                 c.docs.insert(id, Doc { id, body, fields, text, version, expires_at });
             }
             c.fts = text::Index::decode(&mut r)?;
             c.vec = vector::Flat::decode(&mut r)?;
+            if v5 {
+                c.vec.decode_graph(&mut r)?;
+            }
             self.colls.insert(name, c);
         }
         if !r.done() {
@@ -858,26 +1294,56 @@ impl Inner {
         let now = now_ms();
         self.purge_expired(now);
         let gen = self.gen + 1;
-        let snap = self.snapshot(gen, now);
+        let Snap { bytes: snap, seg, locs } = self.snapshot(gen, now);
         let res = (|| {
-            // the new log first (empty), then the snapshot that names it: a crash in between leaves the old pair valid
+            // the body segment and the new log first, then the snapshot that names them: a crash in between leaves
+            // the old pair valid (the new files are leftovers, removed at the next open)
+            let seg = match &seg {
+                Some(b) => {
+                    let p = self.dir.join(seg_name(gen));
+                    log::write_atomic(&p, b)?;
+                    Some(open_seg(&p, gen, b.len() as u64, crc32fast::hash(b))?)
+                }
+                None => None,
+            };
             let new_wal = self.dir.join(wal_name(gen));
             let _ = std::fs::remove_file(&new_wal);
             let (l, _) = log::Log::open(&new_wal, |_, _| Ok(()))?;
             log::sync_dir(&self.dir)?;
             log::write_atomic(&self.dir.join("snapshot"), &snap)?;
-            Ok::<_, Error>(l)
+            Ok::<_, Error>((l, seg))
         })();
         match res {
-            Ok(l) => {
+            Ok((l, new_seg)) => {
                 let old = self.dir.join(wal_name(self.gen));
+                let old_seg = self.dir.join(seg_name(self.gen));
                 self.wal = Some(l);
                 self.gen = gen;
                 self.group_dirty = false;
                 let _ = std::fs::remove_file(old);
+                let _ = std::fs::remove_file(old_seg);
+                // the bodies of cold collections now live in the new segment: memory keeps their place only
+                self.seg = new_seg;
+                for (name, l) in locs {
+                    if let Some(c) = self.colls.get_mut(&name) {
+                        c.cold.clear();
+                        for (id, off, len) in l {
+                            if let Some(d) = c.docs.get_mut(&id) {
+                                d.body = Vec::new();
+                                c.cold.insert(id, (off, len));
+                            }
+                        }
+                    }
+                }
+                self.cold_ram = 0;
+                drop(seg);
                 // expired entries are gone from the snapshot: drop them from memory too
                 self.cache.retain(|_, (_, exp)| *exp == 0 || *exp > now);
                 self.counters.retain(|_, c| c.expires_at == 0 || c.expires_at > now);
+                for s in self.sets.values_mut() {
+                    s.m.shrink_to_fit();
+                }
+                self.atoms.sweep();
                 drop(snap);
                 trim();
                 Ok(())
@@ -908,12 +1374,83 @@ impl Inner {
 }
 
 impl Inner {
+    /// Ids by a composite index (see `Store::list_index`).
+    #[allow(clippy::too_many_arguments)]
+    fn list_index(&self, coll: &str, index: &str, prefix: &[Val], lo: Option<Val>, hi: Option<Val>, limit: usize, desc: bool) -> Result<Vec<u64>, Error> {
+        let g = self;
+        let sc = g.schemas.get(coll);
+        let xi = sc.and_then(|s| s.indexes.iter().position(|x| x.name == index)).ok_or_else(|| Error::Invalid(format!("collection \"{coll}\" has no index \"{index}\"")))?;
+        let width = sc.unwrap().indexes[xi].fields.len();
+        if prefix.len() > width || (prefix.len() == width && (lo.is_some() || hi.is_some())) {
+            return Err(Error::Invalid(format!("index \"{index}\" has {width} fields")));
+        }
+        if let (Some(l), Some(h)) = (&lo, &hi) {
+            if l > h {
+                return Ok(vec![]);
+            }
+        }
+        let Some(set) = g.colls.get(coll).and_then(|c| c.comp.get(xi)) else { return Ok(vec![]) };
+        let c = &g.colls[coll];
+        let with = |v: Val| {
+            let mut k = prefix.to_vec();
+            k.push(v);
+            k
+        };
+        let lo_b = match lo {
+            Some(v) => Bound::Included((with(v), 0)),
+            None => Bound::Included((prefix.to_vec(), 0)),
+        };
+        let hi_b = match (hi, prefix.last()) {
+            (Some(v), _) => Bound::Excluded((with(schema::succ(&v)), 0)),
+            (None, Some(last)) => {
+                let mut k = prefix[..prefix.len() - 1].to_vec();
+                k.push(schema::succ(last));
+                Bound::Excluded((k, 0))
+            }
+            (None, None) => Bound::Unbounded,
+        };
+        let now = now_ms();
+        let ttl = !c.ttl.is_empty();
+        let it = set.range((lo_b, hi_b)).map(|(_, id)| *id).filter(|id| !ttl || c.alive(*id, now));
+        Ok(if desc { it.rev().take(limit).collect() } else { it.take(limit).collect() })
+    }
+
+    /// The body of a live record, borrowed (from memory or from the body segment).
+    fn body(&self, coll: &str, id: u64, now: i64) -> Option<&[u8]> {
+        let c = self.colls.get(coll)?;
+        self.live(coll, id, now).map(|d| self.body_bytes(c, d))
+    }
+
+    pub(crate) fn body_bytes<'a>(&'a self, c: &'a Coll, d: &'a Doc) -> &'a [u8] {
+        match c.cold.get(&d.id) {
+            Some(&(off, len)) => self.seg.as_ref().map_or(&[][..], |s| s.get(off, len)),
+            None => &d.body,
+        }
+    }
+
+    /// A record as a read returns it: a copy, with its body read from the segment when it is there.
+    pub(crate) fn doc_out(&self, coll: &str, d: &Doc) -> Doc {
+        let mut o = d.clone();
+        if let Some(c) = self.colls.get(coll) {
+            if c.cold.contains_key(&d.id) {
+                o.body = self.body_bytes(c, d).to_vec();
+            }
+        }
+        o
+    }
+}
+
+impl Inner {
     /// The chain rows of the frames replayed on open: a row the chain file already has must be the same row (same
     /// hash); the next one is appended (a crash came after its frame was on disk and before its chain file was
     /// written); anything else is damage.
     fn redo_chain_rows(&mut self, rows: Vec<(String, chain::Row)>) -> Result<(), Error> {
         for (stream, row) in rows {
             let c = self.chain(&stream)?;
+            if row.seq < c.first() {
+                // closed by a checkpoint since: its hash was checked when the checkpoint was made
+                continue;
+            }
             if row.seq <= c.len() {
                 let have = c.read(row.seq, 1)?;
                 if have.first().map(|r| r.hash) != Some(row.hash) {
@@ -959,6 +1496,19 @@ const SNAP_MAGIC: &[u8; 4] = b"KWS2";
 /// The snapshot of a store that has used a phase-3 feature: also the write sequence and, per record, its version and
 /// expiry. A store that never used one keeps writing `KWS2`, byte for byte as before, so an older build still opens it.
 const SNAP_MAGIC_V3: &[u8; 4] = b"KWS3";
+/// `KWS3` and the body segment of the generation: a store with a `cold_bodies` collection. An older build refuses it.
+const SNAP_MAGIC_V4: &[u8; 4] = b"KWS4";
+/// The `KWS3` layout with flags (1: a body segment, as `KWS4`; 2: vector graphs) and the graph of each collection
+/// after its vectors: a store with a collection past the vector-graph line (ADR 0020). An older build refuses it.
+const SNAP_MAGIC_V5: &[u8; 4] = b"KWS5";
+
+/// A snapshot made by `Inner::snapshot`: its bytes, the body segment (with `cold_bodies` collections) and where each
+/// body is in it.
+struct Snap {
+    bytes: Vec<u8>,
+    seg: Option<Vec<u8>>,
+    locs: Vec<(String, Vec<(u64, u64, u32)>)>,
+}
 /// On close, a log longer than this is folded into a snapshot.
 const CLOSE_COMPACT: u64 = 1 << 20;
 
@@ -1050,6 +1600,7 @@ impl Store {
             schemas: HashMap::new(),
             seqs: BTreeMap::new(),
             migrations: BTreeMap::new(),
+            sets: BTreeMap::new(),
             analyzer: text::Analyzer::default(),
             #[cfg(feature = "embed")]
             embedder: None,
@@ -1061,6 +1612,10 @@ impl Store {
             read_only: false,
             lsn: 0,
             v3: false,
+            seg: None,
+            cold_ram: 0,
+            atoms: Atoms::default(),
+            vopts: vector::IndexOptions::default(),
         };
         // snapshot
         let sp = dir.join("snapshot");
@@ -1090,7 +1645,7 @@ impl Store {
         let gen = inner.gen;
         for e in std::fs::read_dir(&dir).map_err(|e| Error::io(&dir, e))?.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with("wal-") && n.ends_with(".log") && n != wal_name(gen) {
+            if (n.starts_with("wal-") && n.ends_with(".log") && n != wal_name(gen)) || (n.starts_with("bodies-") && (n.ends_with(".seg") || n.ends_with(".tmp")) && n != seg_name(gen)) {
                 let _ = std::fs::remove_file(e.path());
             }
             if let Some(c) = n.strip_prefix("chain-").and_then(|x| x.strip_suffix(".log")) {
@@ -1098,6 +1653,10 @@ impl Store {
             }
         }
         inner.redo_chain_rows(rows)?;
+        // a collection past the vector-graph line without a saved graph (a store written by an older build) gets one
+        for c in inner.colls.values_mut() {
+            c.vec.settle();
+        }
         let sh = Arc::new(Shared { inner: Mutex::new(inner), cv: Condvar::new() });
         let flusher = match opts.durability {
             Durability::Group(ms) => {
@@ -1119,6 +1678,106 @@ impl Store {
             self.sh.cv.notify_one();
         }
         Ok(())
+    }
+
+    // ------------------------------------------------------------------ key sets
+
+    fn set_write(&self, mut ops: Vec<Op>, durable: bool) -> Result<(), Error> {
+        let mut g = self.lock();
+        if !g.v3 {
+            ops.insert(0, Op::Format { v: FORMAT_V3 });
+        }
+        let wake = g.write(ops, durable)?;
+        drop(g);
+        self.woke(wake);
+        Ok(())
+    }
+
+    /// Put `key` unless it is there and counts at `now` (its `exp` is later): "the first time?" of the effect ledger
+    /// (an event seen, a message posted once). Durable before it returns `true`; `false`: it was there (nothing is
+    /// written).
+    pub fn set_mark(&self, set: &str, key: &[u8], at: i64, exp: i64, now: i64) -> Result<bool, Error> {
+        let h = keyset::key_hash(key);
+        let mut g = self.lock();
+        g.check()?;
+        if g.sets.get(set).and_then(|s| s.m.get(&h)).is_some_and(|e| e.live(now)) {
+            return Ok(false);
+        }
+        let mut ops = vec![Op::SetPut { set: set.to_string(), h, at, exp, val: None }];
+        if !g.v3 {
+            ops.insert(0, Op::Format { v: FORMAT_V3 });
+        }
+        let wake = g.write(ops, true)?;
+        drop(g);
+        self.woke(wake);
+        Ok(true)
+    }
+
+    /// Put keys as they are given (group commit), in one write: (key, at, exp, val).
+    pub fn set_put(&self, set: &str, items: &[(&[u8], i64, i64, Option<&str>)]) -> Result<(), Error> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let ops = items.iter().map(|(k, at, exp, val)| Op::SetPut { set: set.to_string(), h: keyset::key_hash(k), at: *at, exp: *exp, val: val.map(str::to_string) }).collect();
+        self.set_write(ops, false)
+    }
+
+    /// The entry of a key (also one that expired: the caller compares `exp`).
+    pub fn set_get(&self, set: &str, key: &[u8]) -> Option<keyset::Entry> {
+        let h = keyset::key_hash(key);
+        self.lock().sets.get(set).and_then(|s| s.m.get(&h)).cloned()
+    }
+
+    /// The first of `keys` that is in the set and counts at `now`, with its entry (one lock for all).
+    pub fn set_first(&self, set: &str, keys: &[&[u8]], now: i64) -> Option<(usize, keyset::Entry)> {
+        let g = self.lock();
+        let s = g.sets.get(set)?;
+        keys.iter().enumerate().find_map(|(i, k)| s.m.get(&keyset::key_hash(k)).filter(|e| e.live(now)).map(|e| (i, e.clone())))
+    }
+
+    /// Remove keys; returns how many were there.
+    pub fn set_del(&self, set: &str, keys: &[&[u8]]) -> Result<usize, Error> {
+        let hs: Vec<u128> = {
+            let g = self.lock();
+            let Some(s) = g.sets.get(set) else { return Ok(0) };
+            keys.iter().map(|k| keyset::key_hash(k)).filter(|h| s.m.contains_key(h)).collect()
+        };
+        if hs.is_empty() {
+            return Ok(0);
+        }
+        let n = hs.len();
+        self.set_write(hs.into_iter().map(|h| Op::SetDel { set: set.to_string(), h }).collect(), false)?;
+        Ok(n)
+    }
+
+    pub fn set_drop(&self, set: &str) -> Result<(), Error> {
+        if !self.lock().sets.contains_key(set) {
+            return Ok(());
+        }
+        self.set_write(vec![Op::SetDrop { set: set.to_string() }], false)
+    }
+
+    /// Entries of a set (expired ones too).
+    pub fn set_len(&self, set: &str) -> usize {
+        self.lock().sets.get(set).map_or(0, |s| s.m.len())
+    }
+
+    /// Every entry of a set with its key hash, in hash order (to compare with another copy).
+    pub fn set_scan(&self, set: &str, mut visit: impl FnMut(u128, &keyset::Entry)) -> usize {
+        let g = self.lock();
+        let Some(s) = g.sets.get(set) else { return 0 };
+        let mut hs: Vec<(&u128, &keyset::Entry)> = s.m.iter().collect();
+        hs.sort_by_key(|x| *x.0);
+        for (h, e) in &hs {
+            visit(**h, e);
+        }
+        hs.len()
+    }
+
+    /// Bytes the sets take in memory (entries × the map's slots, and the texts).
+    pub fn set_memory(&self) -> usize {
+        let g = self.lock();
+        g.sets.values().map(|s| s.m.capacity() * (std::mem::size_of::<(u128, keyset::Entry)>() + 1) + s.m.values().map(|e| e.val.as_ref().map_or(0, |v| v.len())).sum::<usize>()).sum()
     }
 
     // ------------------------------------------------------------------ records
@@ -1222,49 +1881,45 @@ impl Store {
         let g = self.lock();
         let ui = g.schemas.get(coll).and_then(|s| s.unique.iter().position(|u| u.name == name)).ok_or_else(|| Error::Invalid(format!("collection \"{coll}\" has no unique key \"{name}\"")))?;
         let now = now_ms();
-        Ok(g.colls.get(coll).and_then(|c| c.uniq.get(ui)).and_then(|m| m.get(key)).and_then(|id| g.live(coll, *id, now)).cloned())
+        Ok(g.colls.get(coll).and_then(|c| c.uniq.get(ui)).and_then(|m| m.get(key)).and_then(|id| g.live(coll, *id, now)).map(|d| g.doc_out(coll, d)))
     }
 
     /// Ids by a composite index of the collection's schema: records whose first fields equal `prefix` and whose next
     /// field is in `[lo, hi]` (both inclusive, `None` open), in index order (then by id), or reversed with `desc`.
     /// E.g. index (ws, status, updated): `prefix [ws, "open"]`, `lo` a time, `desc`: the open items, newest first.
     pub fn list_index(&self, coll: &str, index: &str, prefix: &[Val], lo: Option<Val>, hi: Option<Val>, limit: usize, desc: bool) -> Result<Vec<u64>, Error> {
+        self.lock().list_index(coll, index, prefix, lo, hi, limit, desc)
+    }
+
+    /// The bodies of live records, each borrowed for the time of `visit` (no copy of the record), all under one
+    /// lock; missing and expired ids are skipped. Returns how many were visited.
+    pub fn bodies_each(&self, coll: &str, ids: &[u64], mut visit: impl FnMut(u64, &[u8])) -> usize {
         let g = self.lock();
-        let sc = g.schemas.get(coll);
-        let xi = sc.and_then(|s| s.indexes.iter().position(|x| x.name == index)).ok_or_else(|| Error::Invalid(format!("collection \"{coll}\" has no index \"{index}\"")))?;
-        let width = sc.unwrap().indexes[xi].fields.len();
-        if prefix.len() > width || (prefix.len() == width && (lo.is_some() || hi.is_some())) {
-            return Err(Error::Invalid(format!("index \"{index}\" has {width} fields")));
-        }
-        if let (Some(l), Some(h)) = (&lo, &hi) {
-            if l > h {
-                return Ok(vec![]);
-            }
-        }
-        let Some(set) = g.colls.get(coll).and_then(|c| c.comp.get(xi)) else { return Ok(vec![]) };
-        let c = &g.colls[coll];
-        let with = |v: Val| {
-            let mut k = prefix.to_vec();
-            k.push(v);
-            k
-        };
-        let lo_b = match lo {
-            Some(v) => Bound::Included((with(v), 0)),
-            None => Bound::Included((prefix.to_vec(), 0)),
-        };
-        let hi_b = match (hi, prefix.last()) {
-            (Some(v), _) => Bound::Excluded((with(schema::succ(&v)), 0)),
-            (None, Some(last)) => {
-                let mut k = prefix[..prefix.len() - 1].to_vec();
-                k.push(schema::succ(last));
-                Bound::Excluded((k, 0))
-            }
-            (None, None) => Bound::Unbounded,
-        };
         let now = now_ms();
-        let ttl = !c.ttl.is_empty();
-        let it = set.range((lo_b, hi_b)).map(|(_, id)| *id).filter(|id| !ttl || c.alive(*id, now));
-        Ok(if desc { it.rev().take(limit).collect() } else { it.take(limit).collect() })
+        let mut n = 0;
+        for &id in ids {
+            if let Some(b) = g.body(coll, id, now) {
+                visit(id, b);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// `list_index` and `bodies_each` under one lock: the bodies of the records the index read finds, in its order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_index_bodies(&self, coll: &str, index: &str, prefix: &[Val], lo: Option<Val>, hi: Option<Val>, limit: usize, desc: bool, mut visit: impl FnMut(u64, &[u8])) -> Result<usize, Error> {
+        let g = self.lock();
+        let ids = g.list_index(coll, index, prefix, lo, hi, limit, desc)?;
+        let now = now_ms();
+        let mut n = 0;
+        for id in ids {
+            if let Some(b) = g.body(coll, id, now) {
+                visit(id, b);
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// The version of a record (`Doc::version`), if it is there.
@@ -1284,7 +1939,8 @@ impl Store {
 
     /// A live record (not expired).
     pub fn get(&self, coll: &str, id: u64) -> Option<Doc> {
-        self.lock().live(coll, id, now_ms()).cloned()
+        let g = self.lock();
+        g.live(coll, id, now_ms()).map(|d| g.doc_out(coll, d))
     }
 
     /// Live records of a collection.
@@ -1296,7 +1952,7 @@ impl Store {
     pub fn list(&self, coll: &str, field: &str, lo: Option<Val>, hi: Option<Val>, limit: usize, desc: bool) -> Vec<u64> {
         let g = self.lock();
         let Some(c) = g.coll(coll) else { return vec![] };
-        let f = field.to_string();
+        let f: Name = field.into();
         let lo_b = match lo {
             Some(v) => Bound::Included((f.clone(), v, 0)),
             None => Bound::Included((f.clone(), Val::Int(i64::MIN), 0)),
@@ -1304,11 +1960,19 @@ impl Store {
         let hi_b = match hi {
             Some(v) => Bound::Included((f.clone(), v, u64::MAX)),
             // past every value of this field: the next field name
-            None => Bound::Excluded((format!("{f}\u{0}"), Val::Int(i64::MIN), 0)),
+            None => Bound::Excluded((format!("{f}\u{0}").into(), Val::Int(i64::MIN), 0)),
         };
         let now = now_ms();
         let ttl = !c.ttl.is_empty();
-        let it = c.idx.range((lo_b, hi_b)).map(|(_, _, id)| *id).filter(|id| !ttl || c.alive(*id, now));
+        // a collection without the field index: its entries of this field, made for this read
+        let walked: BTreeSet<(Name, Val, u64)>;
+        let idx = if g.schemas.get(coll).is_some_and(|s| s.no_field_index) {
+            walked = c.docs.values().flat_map(|d| d.fields.iter().filter(|(n, _)| **n == *field).map(move |(n, v)| (n.clone(), v.clone(), d.id))).collect();
+            &walked
+        } else {
+            &c.idx
+        };
+        let it = idx.range((lo_b, hi_b)).map(|(_, _, id)| *id).filter(|id| !ttl || c.alive(*id, now));
         if desc {
             it.rev().take(limit).collect()
         } else {
@@ -1335,23 +1999,165 @@ impl Store {
         let now = now_ms();
         let ttl = !c.ttl.is_empty();
         let keep = |id: u64| (!ttl || c.alive(id, now)) && (cf.empty() || c.docs.get(&id).is_some_and(|d| cf.matches(d)));
+        // filter first: the field index gives the records that can pass (when a filter is selective), and only those
+        // are scored; `exact` when every filter was answered by the index, so nothing is left to check a record
+        let fidx = !g.schemas.get(coll).is_some_and(|s| s.no_field_index);
+        let cand = if cf.empty() || !fidx { None } else { candidates(&c.idx, &q.filters) };
+        let exact = cand.as_ref().is_some_and(|x| x.1) && !ttl;
+        let keep_c = |id: u64| exact || keep(id);
+        let keep = &keep;
         let text = q.text.as_deref().filter(|t| !t.trim().is_empty());
-        let mut bm: Vec<(u64, f32)> = text.map(|t| c.fts.scores(&g.analyzer, t, &keep).into_iter().collect()).unwrap_or_default();
-        bm.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let qv = match (&q.vector, q.embed, text) {
             (Some(v), _, _) => Some(v.clone()),
             (None, true, Some(t)) => Some(g.embed_text(t)?),
             _ => None,
         };
+        let both = text.is_some() && qv.is_some();
+        // one side alone: its top k (by score, then id), the same as sorting the complete list and cutting it; both:
+        // each side's top `fusion_depth` (0: complete lists)
+        let depth = if both {
+            match q.fusion_depth {
+                Some(0) => usize::MAX,
+                Some(d) => d.max(q.k),
+                None => fusion_depth(q.k, c.docs.len()),
+            }
+        } else {
+            q.k
+        };
+        let mut bm: Vec<(u64, f32)> = match text {
+            None => vec![],
+            Some(t) => {
+                let mask = cand.as_ref().map(|(ids, _)| {
+                    let mut mask = vec![0u64; c.fts.slots().div_ceil(64)];
+                    for id in ids {
+                        if let Some(s) = c.fts.slot_of(*id) {
+                            mask[(s >> 6) as usize] |= 1u64 << (s & 63);
+                        }
+                    }
+                    mask
+                });
+                let kf: &dyn Fn(u64) -> bool = if cand.is_some() { &keep_c } else { keep };
+                let mut v = c.fts.scores_in(&g.analyzer, t, mask.as_deref(), kf);
+                top_n(&mut v, depth);
+                v
+            }
+        };
         let mut vs: Vec<(u64, f32)> = match &qv {
-            Some(v) if c.vec.len() > 0 => c.vec.scan(v, &keep).map_err(Error::Invalid)?,
+            Some(v) if c.vec.len() > 0 => {
+                let u = c.vec.prepare(v).map_err(Error::Invalid)?;
+                let min = q.min_cos.unwrap_or(f32::NEG_INFINITY);
+                // the full scan (of the candidates, when a filter gave them): exact up to the 8-bit rows
+                let scan = || {
+                    let mut top = TopK::new(depth);
+                    let mut score = |r: usize, check: bool| {
+                        let id = c.vec.id_at(r);
+                        if id != vector::FREE && (!check || keep(id)) {
+                            let cos = c.vec.cos_at(&u, r);
+                            if cos >= min {
+                                top.push(id, cos);
+                            }
+                        }
+                    };
+                    match &cand {
+                        Some((ids, _)) => {
+                            // the rows of the candidates in memory order: a selective filter reads few rows, a wide one
+                            // reads them like the full scan, marked in a bitmap instead of sorted
+                            if ids.len() * 8 < c.vec.len() {
+                                let mut rows: Vec<usize> = ids.iter().filter_map(|id| c.vec.slot_of(*id)).collect();
+                                rows.sort_unstable();
+                                rows.into_iter().for_each(|r| score(r, !exact));
+                            } else {
+                                let mut bits = vec![0u64; c.vec.rows().div_ceil(64)];
+                                for r in ids.iter().filter_map(|id| c.vec.slot_of(*id)) {
+                                    bits[r >> 6] |= 1u64 << (r & 63);
+                                }
+                                for (w, mut b) in bits.into_iter().enumerate() {
+                                    while b != 0 {
+                                        let r = (w << 6) | b.trailing_zeros() as usize;
+                                        b &= b - 1;
+                                        score(r, !exact);
+                                    }
+                                }
+                            }
+                        }
+                        None => (0..c.vec.rows()).for_each(|r| score(r, true)),
+                    }
+                    top.into_sorted()
+                };
+                // the graph (ADR 0020): past the vector-graph line, unless the caller wants the exact answer, the
+                // complete list is asked (complete fusion), or a filter leaves few enough candidates to scan them
+                let walk = || {
+                    let found = match &cand {
+                        None => c.vec.graph_top(&u, depth, q.ef, &|r| keep(c.vec.id_at(r))),
+                        Some((ids, _)) => {
+                            let mut bits = vec![0u64; c.vec.rows().div_ceil(64)];
+                            for r in ids.iter().filter_map(|id| c.vec.slot_of(*id)) {
+                                bits[r >> 6] |= 1u64 << (r & 63);
+                            }
+                            c.vec.graph_top(&u, depth, q.ef, &|r| bits[r >> 6] & (1u64 << (r & 63)) != 0 && keep_c(c.vec.id_at(r)))
+                        }
+                    };
+                    let mut v: Vec<(u64, f32)> = found.unwrap_or_default().into_iter().map(|(r, cos)| (c.vec.id_at(r), cos)).filter(|x| x.1 >= min).collect();
+                    top_n(&mut v, depth);
+                    v
+                };
+                // the binary pre-filter (ADR 0020): the best rows by code, rescored with the 8-bit rows
+                let pre = || {
+                    let bits;
+                    let only = match &cand {
+                        None => None,
+                        Some((ids, _)) => {
+                            let mut b = vec![0u64; c.vec.rows().div_ceil(64)];
+                            for r in ids.iter().filter_map(|id| c.vec.slot_of(*id)) {
+                                b[r >> 6] |= 1u64 << (r & 63);
+                            }
+                            bits = b;
+                            Some(&bits[..])
+                        }
+                    };
+                    let check = cand.is_none() || !exact;
+                    let rows = c.vec.prefilter_rows(&u, depth, only, &|r| !check || keep(c.vec.id_at(r)))?;
+                    let mut top = TopK::new(depth);
+                    for r in rows {
+                        let cos = c.vec.cos_at(&u, r);
+                        if cos >= min {
+                            top.push(c.vec.id_at(r), cos);
+                        }
+                    }
+                    Some(top.into_sorted())
+                };
+                let wide = !q.exact && depth != usize::MAX && cand.as_ref().is_none_or(|(ids, _)| ids.len() > c.vec.options().exact_max);
+                let eligible = c.vec.graph().is_some() && !q.exact && depth != usize::MAX && cand.as_ref().is_none_or(|(ids, _)| ids.len() > c.vec.options().exact_max);
+                // the graph answers while its recall, measured on a sample of these searches, holds (or when the
+                // caller set `ef`); a sampled search is answered by the scan
+                let (graph, sample) = match (eligible, q.ef) {
+                    (false, _) => (false, false),
+                    (true, Some(_)) => (true, false),
+                    (true, None) => c.vec.graph_turn(),
+                };
+                let ids_of = |v: &[(u64, f32)]| v.iter().map(|h| h.0).collect::<Vec<_>>();
+                if sample {
+                    let (g, x) = (walk(), scan());
+                    c.vec.record(&ids_of(&g), &ids_of(&x));
+                    x
+                } else if graph {
+                    walk()
+                } else if wide && c.vec.prefilter().is_some() {
+                    if c.vec.prefilter_sample() {
+                        let x = scan();
+                        if let Some(p) = pre() {
+                            c.vec.prefilter_record(&ids_of(&p), &ids_of(&x));
+                        }
+                        x
+                    } else {
+                        pre().unwrap_or_else(scan)
+                    }
+                } else {
+                    scan()
+                }
+            }
             _ => vec![],
         };
-        if let Some(m) = q.min_cos {
-            vs.retain(|x| x.1 >= m);
-        }
-        vs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let both = text.is_some() && qv.is_some();
         let mut hits: Vec<Hit> = if both {
             // reciprocal rank fusion (k = 60): no score scales to reconcile
             let mut m: HashMap<u64, Hit> = HashMap::new();
@@ -1367,9 +2173,9 @@ impl Store {
             }
             m.into_values().collect()
         } else if qv.is_some() {
-            vs.into_iter().map(|(id, s)| Hit { id, score: s, bm25: None, cos: Some(s) }).collect()
+            std::mem::take(&mut vs).into_iter().map(|(id, s)| Hit { id, score: s, bm25: None, cos: Some(s) }).collect()
         } else {
-            bm.into_iter().map(|(id, s)| Hit { id, score: s, bm25: Some(s), cos: None }).collect()
+            std::mem::take(&mut bm).into_iter().map(|(id, s)| Hit { id, score: s, bm25: Some(s), cos: None }).collect()
         };
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
         hits.truncate(q.k);
@@ -1520,6 +2326,12 @@ impl Store {
         self.lock().chain(stream)?.read(from_seq, limit)
     }
 
+    /// The rows of `chain_read`, each borrowed for the time of `visit` (no allocation a row; for bindings that copy
+    /// the rows out in their own shape). Returns how many rows were visited.
+    pub fn chain_read_each(&self, stream: &str, from_seq: u64, limit: usize, visit: impl FnMut(chain::RowRef<'_>) -> Result<(), Error>) -> Result<usize, Error> {
+        self.lock().chain(stream)?.read_each(from_seq, limit, visit)
+    }
+
     pub fn chain_len(&self, stream: &str) -> Result<u64, Error> {
         Ok(self.lock().chain(stream)?.len())
     }
@@ -1536,6 +2348,33 @@ impl Store {
 
     pub fn chain_verify(&self, stream: &str) -> Result<chain::Verify, Error> {
         self.lock().chain(stream)?.verify()
+    }
+
+    /// `chain_verify`, and the signature of every checkpoint whose key id `key` knows.
+    pub fn chain_verify_with(&self, stream: &str, key: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<chain::Verify, Error> {
+        self.lock().chain(stream)?.verify_with(key)
+    }
+
+    /// Retention for a chain: close rows `..= upto` with a checkpoint (signed with `key` = (id, bytes) if given) and
+    /// remove them from the chain file, after copying them to an archive file if `archive` (see `Chain::checkpoint`).
+    /// The rows after it still verify; reads start at the first row kept.
+    pub fn chain_checkpoint(&self, stream: &str, upto: u64, key: Option<(&str, &[u8])>, archive: bool) -> Result<chain::Checkpoint, Error> {
+        let mut g = self.lock();
+        g.check()?;
+        let r = g.chain(stream)?.checkpoint(upto, now_ms(), key, archive);
+        if let Err(Error::Io(e)) = &r {
+            g.poisoned = Some(e.clone());
+        }
+        r
+    }
+
+    pub fn chain_checkpoints(&self, stream: &str) -> Result<Vec<chain::Checkpoint>, Error> {
+        Ok(self.lock().chain(stream)?.checkpoints().to_vec())
+    }
+
+    /// The first row a chain still holds (1 until a checkpoint).
+    pub fn chain_first(&self, stream: &str) -> Result<u64, Error> {
+        Ok(self.lock().chain(stream)?.first())
     }
 
     // ------------------------------------------------------------------ maintenance
@@ -1556,6 +2395,21 @@ impl Store {
         self.lock().compact()
     }
 
+    /// When collections get a vector graph and its parameters (ADR 0020), for every collection of this store, now
+    /// and later: a collection past `graph_min` vectors builds its graph here (that can take seconds), one below half
+    /// of it drops its graph. Not saved: give it again after every open (the default is `IndexOptions::default()`).
+    pub fn set_vector_index(&self, o: vector::IndexOptions) -> Result<(), Error> {
+        if o.params.m < 2 || o.params.m > 120 || o.params.ef_construction == 0 || o.params.ef_search == 0 || !(0.0..=1.0).contains(&o.min_recall) || o.sample_every == 0 {
+            return Err(Error::Invalid("vector index: m must be 2..=120, ef_construction, ef_search and sample_every above 0, min_recall 0..=1".into()));
+        }
+        let mut g = self.lock();
+        g.vopts = o.clone();
+        for c in g.colls.values_mut() {
+            c.vec.set_options(o.clone());
+        }
+        Ok(())
+    }
+
     pub fn stats(&self) -> Stats {
         let g = self.lock();
         Stats {
@@ -1572,6 +2426,17 @@ impl Store {
             recovered_cut: g.recovered_cut,
             lsn: g.lsn,
             v3: g.v3,
+            cold_bytes: g.seg.as_ref().map_or(0, |s| s.map.len() as u64),
+            cold_ram_bytes: g.cold_ram,
+            set_keys: g.sets.values().map(|s| s.m.len() as u64).sum(),
+            vector_graphs: g.colls.values().filter(|c| c.vec.graph().is_some()).count(),
+            graph_nodes: g.colls.values().filter_map(|c| c.vec.graph()).map(|x| x.nodes - x.deleted).sum(),
+            vector_bytes: g.colls.values().map(|c| c.vec.bytes() as u64).sum(),
+            graphs_used: g.colls.values().filter(|c| c.vec.graph().is_some() && { let (n, r) = c.vec.watch.state(); n >= 16 && r >= c.vec.options().min_recall }).count(),
+            graph_recall: g.colls.values().filter(|c| c.vec.graph().is_some() && c.vec.watch.state().0 > 0).map(|c| c.vec.watch.state().1).fold(1.0, f32::min),
+            graphs_parked: g.colls.values().filter(|c| c.vec.parked() > 0).count(),
+            prefilters: g.colls.values().filter(|c| c.vec.prefilter().is_some()).count(),
+            prefilter_recall: g.colls.values().filter_map(|c| c.vec.prefilter()).filter(|p| p.watch.state().0 > 0).map(|p| p.watch.state().1).fold(1.0, f32::min),
         }
     }
 

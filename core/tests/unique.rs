@@ -11,7 +11,7 @@ fn never() -> Options {
 }
 
 fn doc(fields: &[(&str, Val)]) -> DocIn {
-    DocIn { body: b"{}".to_vec(), fields: fields.iter().map(|(n, v)| (n.to_string(), v.clone())).collect(), ..Default::default() }
+    DocIn { body: b"{}".to_vec(), fields: fields.iter().map(|(n, v)| ((*n).into(), v.clone())).collect(), ..Default::default() }
 }
 
 fn s(v: &str) -> Val {
@@ -164,7 +164,7 @@ fn no_duplicates(st: &Store) -> Result<(), TestCaseError> {
     let mut seen = std::collections::HashSet::new();
     for id in st.ids("u") {
         let d = st.get("u", id).unwrap();
-        if let Some((_, k)) = d.fields.iter().find(|(n, _)| n == "k") {
+        if let Some((_, k)) = d.fields.iter().find(|(n, _)| &**n == "k") {
             prop_assert!(seen.insert(k.clone()), "key {k:?} twice");
             prop_assert_eq!(st.get_unique("u", "k", &[s("w"), k.clone()]).unwrap().unwrap().id, id);
         }
@@ -259,7 +259,7 @@ fn unique_under_concurrent_transactions_is_linearizable() {
         assert_eq!(st.ids("u"), ids);
         for (i, k) in &m {
             let f = st.get("u", *i as u64).unwrap().fields;
-            assert_eq!(f.iter().find(|(n, _)| n == "k").map(|(_, v)| v.clone()), k.map(|k| Val::Int(k as i64)));
+            assert_eq!(f.iter().find(|(n, _)| &**n == "k").map(|(_, v)| v.clone()), k.map(|k| Val::Int(k as i64)));
         }
     }
 }

@@ -2,6 +2,8 @@
 //! takes microseconds and a promise would cost more than the work. Durable writes (counters, chains) wait for fsync.
 #![deny(clippy::all)]
 
+use std::collections::HashMap;
+
 use kurwa_core as k;
 use napi::bindgen_prelude::*;
 use napi::Either;
@@ -27,16 +29,20 @@ fn id_of(id: i64) -> Result<u64> {
     Ok(id as u64)
 }
 
+fn ids_of(ids: Vec<i64>) -> Result<Vec<u64>> {
+    ids.into_iter().map(id_of).collect()
+}
+
 fn val(v: Either<String, i64>) -> k::Val {
     match v {
-        Either::A(s) => k::Val::Str(s),
+        Either::A(s) => k::Val::Str(s.into()),
         Either::B(i) => k::Val::Int(i),
     }
 }
 
 fn out_val(v: &k::Val) -> Either<String, i64> {
     match v {
-        k::Val::Str(s) => Either::A(s.clone()),
+        k::Val::Str(s) => Either::A(s.to_string()),
         k::Val::Int(i) => Either::B(*i),
     }
 }
@@ -47,6 +53,26 @@ pub struct OpenOptions {
     pub durability: Option<String>,
     pub group_ms: Option<u32>,
     pub compact_bytes: Option<i64>,
+    /// When collections get a vector graph and its parameters (ADR 0020).
+    pub vector_index: Option<VectorIndexIn>,
+}
+
+#[napi(object)]
+pub struct VectorIndexIn {
+    /// Vectors a collection needs for the binary pre-filter (default 5000; 0: never).
+    pub prefilter_min: Option<u32>,
+    /// Vectors a collection needs for a graph (default 0: never a graph).
+    pub graph_min: Option<u32>,
+    /// Neighbors a node (default 16; level 0 keeps twice as many).
+    pub m: Option<u32>,
+    pub ef_construction: Option<u32>,
+    pub ef_search: Option<u32>,
+    /// A filtered search scans its candidates instead of walking the graph when they are at most this many (default 4000).
+    pub exact_max: Option<u32>,
+    /// The graph answers only while its recall@10, measured on a sample of the searches, is at least this (default 0.95).
+    pub min_recall: Option<f64>,
+    /// One search in this many is a sample (default 256).
+    pub sample_every: Option<u32>,
 }
 
 #[napi(object)]
@@ -108,6 +134,10 @@ pub struct SchemaIn {
     pub sealed: Option<bool>,
     /// A ring: the newest `keep` records (by id) of each group of `by`.
     pub keep_last: Option<RingIn>,
+    /// Bodies on disk (a memory-mapped segment written at compaction), not in memory.
+    pub cold_bodies: Option<bool>,
+    /// `false`: no per-field index (`list` walks the records); the schema's indexes, unique keys and ids still work.
+    pub field_index: Option<bool>,
 }
 
 #[napi(object)]
@@ -162,6 +192,8 @@ fn schema_in(s: SchemaIn) -> k::Schema {
         indexes: s.indexes.unwrap_or_default().into_iter().map(|x| k::Index { name: x.name, fields: x.fields }).collect(),
         sealed: s.sealed.unwrap_or(false),
         keep_last: s.keep_last.map(|r| k::Ring { by: r.by, keep: r.keep as u64 }),
+        cold_bodies: s.cold_bodies.unwrap_or(false),
+        no_field_index: s.field_index == Some(false),
     }
 }
 
@@ -173,6 +205,8 @@ fn schema_out(s: k::Schema) -> SchemaIn {
         indexes: Some(s.indexes.into_iter().map(|x| IndexIn { name: x.name, fields: x.fields }).collect()),
         sealed: s.sealed.then_some(true),
         keep_last: s.keep_last.map(|r| RingIn { by: r.by, keep: r.keep.min(u32::MAX as u64) as u32 }),
+        cold_bodies: s.cold_bodies.then_some(true),
+        field_index: s.no_field_index.then_some(false),
     }
 }
 
@@ -180,7 +214,7 @@ fn record_out(d: k::Doc) -> RecordOut {
     RecordOut {
         id: d.id as i64,
         body: String::from_utf8_lossy(&d.body).into_owned(),
-        fields: d.fields.iter().map(|(n, v)| FieldIn { name: n.clone(), value: out_val(v) }).collect(),
+        fields: d.fields.iter().map(|(n, v)| FieldIn { name: n.to_string(), value: out_val(v) }).collect(),
         text: d.text.into_iter().map(|(_, t)| t).collect(),
         version: d.version as i64,
         expires_at: (d.expires_at != 0).then_some(d.expires_at),
@@ -278,6 +312,12 @@ pub struct QueryIn {
     pub filters: Option<Vec<FilterIn>>,
     pub k: u32,
     pub min_cos: Option<f64>,
+    /// Text and vector together: how many of each side's best are fused; 0: the complete lists.
+    pub fusion_depth: Option<u32>,
+    /// Score every vector even when the collection has a vector graph.
+    pub exact: Option<bool>,
+    /// Candidates kept by a graph search.
+    pub ef: Option<u32>,
 }
 
 #[napi(object)]
@@ -341,12 +381,229 @@ pub struct ChainRow {
     pub hash: String,
 }
 
+/// Rows packed for one crossing of N-API (`chainReadPacked`): every string field of every row in one text, `ends`
+/// the end of each field in UTF-16 units (six a row: task, actor, kind, data, prev, hash), `nums` three a row (seq,
+/// at, 1 when the row has a task). The wrapper slices the text back into row objects; one string and two typed
+/// arrays cross instead of eight properties a row.
+#[napi(object)]
+pub struct ChainPacked {
+    pub text: String,
+    pub ends: Uint32Array,
+    pub nums: Float64Array,
+}
+
+/// Bodies packed for one crossing of N-API (`getBodiesPacked`): all in one text, `ends` the end of each in UTF-16
+/// units.
+#[napi(object)]
+pub struct BodiesPacked {
+    pub text: String,
+    pub ends: Uint32Array,
+}
+
+#[derive(Default)]
+struct Packer {
+    text: String,
+    ends: Vec<u32>,
+    pos: u32,
+}
+
+impl Packer {
+    fn push(&mut self, b: &[u8]) {
+        let s = String::from_utf8_lossy(b);
+        self.text.push_str(&s);
+        self.pos += if s.is_ascii() { s.len() as u32 } else { s.encode_utf16().count() as u32 };
+        self.ends.push(self.pos);
+    }
+    fn done(self) -> BodiesPacked {
+        BodiesPacked { text: self.text, ends: Uint32Array::new(self.ends) }
+    }
+}
+
+/// Bodies that are JSON texts joined into JSON array texts (an empty body is `null`), in a buffer kept for the next
+/// call on this thread (a page read allocates nothing on the Rust side once the buffer has grown). What made the
+/// slowest pages (p99) slow, and how it is avoided (measured: `bench/dop/sessions.js`):
+///
+/// * A JavaScript string above ~128 kB is a large object of its own (fresh pages from the kernel, filled, unmapped
+///   later): a page is cut into arrays of about `JSON_PART` bytes, at the end of a body.
+/// * N-API decodes UTF-8 itself, and one character beyond ASCII made the whole page a two-byte string decoded from
+///   UTF-8. Here every part is Latin-1 (one byte a character, copied into a one-byte string as it is): characters
+///   above U+00FF, which valid JSON has only inside strings, are written as `\uXXXX` escapes, which `JSON.parse`
+///   reads back to the same text. (Two-byte parts encoded here were slower: measured and dropped.)
+struct JsonArray<'a> {
+    buf: &'a mut Vec<u8>,
+    /// Where each array but the last ends in `buf`.
+    cuts: Vec<usize>,
+    start: usize,
+}
+
+const JSON_PART: usize = 48 << 10;
+
+impl JsonArray<'_> {
+    fn push(&mut self, b: &[u8]) {
+        if self.buf.len() > self.start && self.buf.len() - self.start >= JSON_PART {
+            self.buf.push(b']');
+            self.cuts.push(self.buf.len());
+            self.start = self.buf.len();
+        }
+        self.buf.push(if self.buf.len() == self.start { b'[' } else { b',' });
+        if b.is_empty() {
+            self.buf.extend_from_slice(b"null");
+        } else if b.is_ascii() {
+            self.buf.extend_from_slice(b);
+        } else {
+            latin1_json(b, self.buf);
+        }
+    }
+}
+
+/// A JSON text as Latin-1 bytes: runs of ASCII copied as they are, characters up to U+00FF as one byte, the others
+/// as `\uXXXX` (UTF-16 units), decoded here byte by byte (no `char` iteration: a page of Cyrillic output is mostly
+/// two-byte sequences). Broken UTF-8 becomes U+FFFD, as a lossy conversion makes it.
+fn latin1_json(b: &[u8], out: &mut Vec<u8>) {
+    if std::str::from_utf8(b).is_err() {
+        return latin1_json(String::from_utf8_lossy(b).as_bytes(), out);
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let esc = |out: &mut Vec<u8>, u: u32| out.extend_from_slice(&[b'\\', b'u', HEX[(u >> 12) as usize & 15], HEX[(u >> 8) as usize & 15], HEX[(u >> 4) as usize & 15], HEX[u as usize & 15]]);
+    out.reserve(b.len() * 3);
+    let mut i = 0;
+    while i < b.len() {
+        let run = b[i..].iter().position(|&c| c >= 0x80).unwrap_or(b.len() - i);
+        out.extend_from_slice(&b[i..i + run]);
+        i += run;
+        if i >= b.len() {
+            break;
+        }
+        // valid UTF-8 (checked above): a lead byte and its continuation bytes
+        let c0 = b[i] as u32;
+        if c0 < 0xe0 {
+            let cp = ((c0 & 0x1f) << 6) | (b[i + 1] as u32 & 0x3f);
+            if cp <= 0xff {
+                out.push(cp as u8);
+            } else {
+                esc(out, cp);
+            }
+            i += 2;
+        } else if c0 < 0xf0 {
+            esc(out, ((c0 & 0x0f) << 12) | ((b[i + 1] as u32 & 0x3f) << 6) | (b[i + 2] as u32 & 0x3f));
+            i += 3;
+        } else {
+            let cp = ((c0 & 0x07) << 18) | ((b[i + 1] as u32 & 0x3f) << 12) | ((b[i + 2] as u32 & 0x3f) << 6) | (b[i + 3] as u32 & 0x3f);
+            let v = cp - 0x10000;
+            esc(out, 0xd800 | (v >> 10));
+            esc(out, 0xdc00 | (v & 0x3ff));
+            i += 4;
+        }
+    }
+}
+
+thread_local! {
+    static JSON_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A buffer larger than this is not kept after the call.
+const JSON_KEEP: usize = 4 << 20;
+
+/// Fill JSON array texts with `fill` and make them JavaScript (one-byte) strings: an array of one or more texts,
+/// each a JSON array (the wrapper parses each and joins them).
+fn json_text(env: &Env, fill: impl FnOnce(&mut JsonArray) -> Result<()>) -> Result<Array> {
+    JSON_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        let mut j = JsonArray { buf: &mut buf, cuts: Vec::new(), start: 0 };
+        fill(&mut j)?;
+        let JsonArray { cuts, start, .. } = j;
+        if buf.len() == start {
+            buf.push(b'[');
+        }
+        buf.push(b']');
+        let mut out = env.create_array(cuts.len() as u32 + 1)?;
+        let mut from = 0;
+        for (i, end) in cuts.iter().copied().chain(std::iter::once(buf.len())).enumerate() {
+            out.set(i as u32, env.create_string_latin1(&buf[from..end])?)?;
+            from = end;
+        }
+        if buf.capacity() > JSON_KEEP {
+            *buf = Vec::new();
+        }
+        Ok(out)
+    })
+}
+
+/// A key of a key set as it is put: `exp` 0 is never; `val` a short text (a reason).
+#[napi(object)]
+pub struct SetItemIn {
+    pub key: String,
+    pub at: i64,
+    pub exp: i64,
+    pub val: Option<String>,
+}
+
+#[napi(object)]
+pub struct SetEntryOut {
+    pub at: i64,
+    pub exp: i64,
+    pub val: Option<String>,
+}
+
+/// `setFirst`: the index of the first key of the list that counts, with its entry.
+#[napi(object)]
+pub struct SetFirstOut {
+    pub index: u32,
+    pub at: i64,
+    pub exp: i64,
+    pub val: Option<String>,
+}
+
+/// `setScan`: the key hashes (32 hex digits each, one text), `at`/`exp` two numbers an entry, the texts.
+#[napi(object)]
+pub struct SetScanOut {
+    pub hashes: String,
+    pub nums: Float64Array,
+    pub vals: Vec<Option<String>>,
+}
+
 #[napi(object)]
 pub struct VerifyOut {
     pub ok: bool,
     pub rows: i64,
     pub broken_at: Option<i64>,
     pub reason: Option<String>,
+    /// The first row verified (after the last checkpoint).
+    pub from: i64,
+    pub checkpoints: i64,
+    /// Signed checkpoints whose key was not given.
+    pub unchecked: i64,
+}
+
+/// `chainCheckpoint` options: `keyId` + `key` sign the checkpoint (HMAC-SHA256); `archive` keeps the rows in an
+/// archive file next to the chain.
+#[napi(object)]
+pub struct CheckpointIn {
+    pub key_id: Option<String>,
+    pub key: Option<Buffer>,
+    pub archive: Option<bool>,
+}
+
+#[napi(object)]
+pub struct CheckpointOut {
+    pub seq: i64,
+    pub hash: String,
+    pub at: i64,
+    pub made: i64,
+    pub rows: i64,
+    pub prev: String,
+    pub key_id: String,
+    pub sig: String,
+    pub id: String,
+}
+
+fn ckpt_out(c: k::chain::Checkpoint) -> CheckpointOut {
+    CheckpointOut { seq: c.seq as i64, hash: k::chain::hex(&c.hash), at: c.at, made: c.made, rows: c.rows as i64, prev: k::chain::hex(&c.prev), key_id: c.key_id, sig: k::chain::hex(&c.sig), id: k::chain::hex(&c.id) }
+}
+
+fn verify_out(v: k::chain::Verify) -> VerifyOut {
+    VerifyOut { ok: v.ok, rows: v.rows as i64, broken_at: v.broken_at.map(|x| x as i64), reason: v.reason, from: v.from as i64, checkpoints: v.checkpoints as i64, unchecked: v.unchecked as i64 }
 }
 
 #[napi(object)]
@@ -370,6 +627,25 @@ pub struct StatsOut {
     pub recovered_cut: i64,
     pub lsn: i64,
     pub v3: bool,
+    /// Bytes of the body segment (bodies of `coldBodies` collections on disk).
+    pub cold_bytes: i64,
+    /// Bytes of bodies of `coldBodies` collections written since the last compaction (in memory).
+    pub cold_ram_bytes: i64,
+    /// Entries of all key sets.
+    pub set_keys: i64,
+    /// Collections with a vector graph, and the vectors in their graphs.
+    pub vector_graphs: u32,
+    pub graph_nodes: u32,
+    /// Bytes of all vectors and their graphs.
+    pub vector_bytes: i64,
+    /// Collections whose graph answers now, and the lowest measured graph recall@10 (1 before any measurement).
+    pub graphs_used: u32,
+    pub graph_recall: f64,
+    /// Collections whose graph was dropped for a measured recall below the line.
+    pub graphs_parked: u32,
+    /// Collections with the binary pre-filter on, and its lowest measured recall@10 (1 before any measurement).
+    pub prefilters: u32,
+    pub prefilter_recall: f64,
 }
 
 fn row_out(r: k::chain::Row) -> ChainRow {
@@ -403,7 +679,7 @@ fn doc_in(r: RecordIn) -> Result<(u64, k::DocIn)> {
         id_of(r.id)?,
         k::DocIn {
             body: r.body.into_bytes(),
-            fields: r.fields.unwrap_or_default().into_iter().map(|f| (f.name, val(f.value))).collect(),
+            fields: r.fields.unwrap_or_default().into_iter().map(|f| (f.name.into(), val(f.value))).collect(),
             text: r.text.unwrap_or_default().into_iter().map(|t| (t.weight as f32, t.text)).collect(),
             vector: r.vector.map(|v| v.into_iter().map(|x| x as f32).collect()),
             embed: r.embed.unwrap_or(false),
@@ -485,6 +761,7 @@ impl Store {
     #[napi(factory)]
     pub fn open(dir: String, options: Option<OpenOptions>) -> Result<Store> {
         let mut o = k::Options::default();
+        let mut vi = None;
         if let Some(x) = options {
             let ms = x.group_ms.unwrap_or(20) as u64;
             o.durability = match x.durability.as_deref() {
@@ -496,8 +773,26 @@ impl Store {
             if let Some(b) = x.compact_bytes {
                 o.compact_bytes = b.max(4096) as u64;
             }
+            vi = x.vector_index;
         }
-        Ok(Store { s: k::Store::open(dir, o).map_err(err)? })
+        let s = k::Store::open(dir, o).map_err(err)?;
+        if let Some(v) = vi {
+            let d = k::vector::IndexOptions::default();
+            let o = k::vector::IndexOptions {
+                prefilter_min: v.prefilter_min.map_or(d.prefilter_min, |x| x as usize),
+                graph_min: v.graph_min.map_or(d.graph_min, |x| x as usize),
+                params: k::hnsw::Params {
+                    m: v.m.map_or(d.params.m, |x| x as usize),
+                    ef_construction: v.ef_construction.map_or(d.params.ef_construction, |x| x as usize),
+                    ef_search: v.ef_search.map_or(d.params.ef_search, |x| x as usize),
+                },
+                exact_max: v.exact_max.map_or(d.exact_max, |x| x as usize),
+                min_recall: v.min_recall.map_or(d.min_recall, |x| x as f32),
+                sample_every: v.sample_every.unwrap_or(d.sample_every),
+            };
+            s.set_vector_index(o).map_err(err)?;
+        }
+        Ok(Store { s })
     }
 
     // ------------------------------------------------------------------ records
@@ -597,16 +892,46 @@ impl Store {
         Ok(self.s.get(&coll, id_of(id)?).map(record_out))
     }
 
-    /// Bodies of many records at once (missing ids are skipped).
+    /// Bodies of many records at once (missing ids are skipped), each made a JavaScript string (kept for comparison;
+    /// the wrapper's `getBodies` uses `getBodiesPacked`).
     #[napi]
     pub fn get_bodies(&self, coll: String, ids: Vec<i64>) -> Result<Vec<String>> {
+        let ids = ids_of(ids)?;
         let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(d) = self.s.get(&coll, id_of(id)?) {
-                out.push(String::from_utf8_lossy(&d.body).into_owned());
-            }
-        }
+        self.s.bodies_each(&coll, &ids, |_, b| out.push(String::from_utf8_lossy(b).into_owned()));
         Ok(out)
+    }
+
+    /// Bodies of many records in one text with the end of each (UTF-16 units): one string crosses N-API, the wrapper
+    /// slices it. Read borrowed from the store (no copy of each record), under one lock.
+    #[napi]
+    pub fn get_bodies_packed(&self, coll: String, ids: Vec<i64>) -> Result<BodiesPacked> {
+        let ids = ids_of(ids)?;
+        let mut p = Packer::default();
+        self.s.bodies_each(&coll, &ids, |_, b| p.push(b));
+        Ok(p.done())
+    }
+
+    /// Bodies (JSON) of many records as the text of one JSON array, for one `JSON.parse` (missing ids are skipped).
+    #[napi]
+    pub fn get_json(&self, env: Env, coll: String, ids: Vec<i64>) -> Result<Array> {
+        let ids = ids_of(ids)?;
+        json_text(&env, |j| {
+            self.s.bodies_each(&coll, &ids, |_, b| j.push(b));
+            Ok(())
+        })
+    }
+
+    /// The bodies (JSON) of the records a composite index read finds, in its order, as one JSON array text.
+    #[napi]
+    pub fn list_index_json(&self, env: Env, coll: String, q: ListIndexIn) -> Result<Array> {
+        let prefix: Vec<k::Val> = q.prefix.unwrap_or_default().into_iter().map(val).collect();
+        json_text(&env, |j| {
+            self.s
+                .list_index_bodies(&coll, &q.index, &prefix, q.gte.map(val), q.lte.map(val), q.limit.unwrap_or(1000) as usize, q.desc.unwrap_or(false), |_, b| j.push(b))
+                .map(|_| ())
+                .map_err(err)
+        })
     }
 
     #[napi]
@@ -659,6 +984,9 @@ impl Store {
             filters,
             k: q.k as usize,
             min_cos: q.min_cos.map(|x| x as f32),
+            fusion_depth: q.fusion_depth.map(|x| x as usize),
+            exact: q.exact.unwrap_or(false),
+            ef: q.ef.map(|x| x as usize),
         };
         Ok(self
             .s
@@ -754,6 +1082,40 @@ impl Store {
     }
 
     #[napi]
+    pub fn chain_read_packed(&self, stream: String, from_seq: i64, limit: u32) -> Result<ChainPacked> {
+        let mut text = String::new();
+        let mut ends: Vec<u32> = Vec::new();
+        let mut nums: Vec<f64> = Vec::new();
+        let mut pos: u32 = 0;
+        let mut push = |text: &mut String, ends: &mut Vec<u32>, s: &str| {
+            text.push_str(s);
+            pos += if s.is_ascii() { s.len() as u32 } else { s.encode_utf16().count() as u32 };
+            ends.push(pos);
+        };
+        self.s
+            .chain_read_each(&stream, from_seq.max(1) as u64, limit as usize, |r| {
+                if text.is_empty() {
+                    let n = limit.min(4096) as usize;
+                    text.reserve(n * (128 + 24 + r.actor.len() + r.kind.len() + r.data.len() + r.task.map_or(0, str::len)));
+                    ends.reserve(n * 6);
+                    nums.reserve(n * 3);
+                }
+                push(&mut text, &mut ends, r.task.unwrap_or(""));
+                push(&mut text, &mut ends, r.actor);
+                push(&mut text, &mut ends, r.kind);
+                push(&mut text, &mut ends, r.data);
+                push(&mut text, &mut ends, &k::chain::hex(r.prev));
+                push(&mut text, &mut ends, &k::chain::hex(r.hash));
+                nums.push(r.seq as f64);
+                nums.push(r.at as f64);
+                nums.push(if r.task.is_some() { 1.0 } else { 0.0 });
+                Ok(())
+            })
+            .map_err(err)?;
+        Ok(ChainPacked { text, ends: Uint32Array::new(ends), nums: Float64Array::new(nums) })
+    }
+
+    #[napi]
     pub fn chain_last(&self, stream: String) -> Result<LastOut> {
         let (seq, h) = self.s.chain_last(&stream).map_err(err)?;
         Ok(LastOut { seq: seq as i64, hash: k::chain::hex(&h) })
@@ -764,10 +1126,97 @@ impl Store {
         self.s.chain_seq_at(&stream, at).map(|x| x as i64).map_err(err)
     }
 
+    /// Verify a chain; `keys`: key id → key, to check the signatures of its checkpoints too.
     #[napi]
-    pub fn chain_verify(&self, stream: String) -> Result<VerifyOut> {
-        let v = self.s.chain_verify(&stream).map_err(err)?;
-        Ok(VerifyOut { ok: v.ok, rows: v.rows as i64, broken_at: v.broken_at.map(|x| x as i64), reason: v.reason })
+    pub fn chain_verify(&self, stream: String, keys: Option<HashMap<String, Buffer>>) -> Result<VerifyOut> {
+        let keys: HashMap<String, Vec<u8>> = keys.unwrap_or_default().into_iter().map(|(k, v)| (k, v.to_vec())).collect();
+        let v = self.s.chain_verify_with(&stream, &|id| keys.get(id).cloned()).map_err(err)?;
+        Ok(verify_out(v))
+    }
+
+    /// Put `key` unless it is there and counts at `now`: true when it was put (durable before it returns).
+    #[napi]
+    pub fn set_mark(&self, set: String, key: String, at: i64, exp: i64, now: i64) -> Result<bool> {
+        self.s.set_mark(&set, key.as_bytes(), at, exp, now).map_err(err)
+    }
+
+    /// Put keys as given, in one write (group commit).
+    #[napi]
+    pub fn set_put(&self, set: String, items: Vec<SetItemIn>) -> Result<()> {
+        let v: Vec<(&[u8], i64, i64, Option<&str>)> = items.iter().map(|i| (i.key.as_bytes(), i.at, i.exp, i.val.as_deref())).collect();
+        self.s.set_put(&set, &v).map_err(err)
+    }
+
+    /// The entry of a key (one that expired too: compare `exp`).
+    #[napi]
+    pub fn set_get(&self, set: String, key: String) -> Option<SetEntryOut> {
+        self.s.set_get(&set, key.as_bytes()).map(|e| SetEntryOut { at: e.at, exp: e.exp, val: e.val.map(String::from) })
+    }
+
+    /// The first of `keys` in the set that counts at `now`.
+    #[napi]
+    pub fn set_first(&self, set: String, keys: Vec<String>, now: i64) -> Option<SetFirstOut> {
+        let ks: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes()).collect();
+        self.s.set_first(&set, &ks, now).map(|(i, e)| SetFirstOut { index: i as u32, at: e.at, exp: e.exp, val: e.val.map(String::from) })
+    }
+
+    #[napi]
+    pub fn set_del(&self, set: String, keys: Vec<String>) -> Result<u32> {
+        let ks: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes()).collect();
+        self.s.set_del(&set, &ks).map(|n| n as u32).map_err(err)
+    }
+
+    #[napi]
+    pub fn set_drop(&self, set: String) -> Result<()> {
+        self.s.set_drop(&set).map_err(err)
+    }
+
+    #[napi]
+    pub fn set_count(&self, set: String) -> u32 {
+        self.s.set_len(&set) as u32
+    }
+
+    #[napi]
+    pub fn set_scan(&self, set: String) -> SetScanOut {
+        let mut hashes = String::new();
+        let mut nums = Vec::new();
+        let mut vals = Vec::new();
+        self.s.set_scan(&set, |h, e| {
+            hashes.push_str(&format!("{h:032x}"));
+            nums.push(e.at as f64);
+            nums.push(e.exp as f64);
+            vals.push(e.val.as_deref().map(str::to_string));
+        });
+        SetScanOut { hashes, nums: Float64Array::new(nums), vals }
+    }
+
+    /// Bytes the key sets take in memory.
+    #[napi]
+    pub fn set_memory(&self) -> i64 {
+        self.s.set_memory() as i64
+    }
+
+    /// Retention: close rows up to `upto` with a checkpoint and remove them from the chain file.
+    #[napi]
+    pub fn chain_checkpoint(&self, stream: String, upto: i64, o: Option<CheckpointIn>) -> Result<CheckpointOut> {
+        let o = o.unwrap_or(CheckpointIn { key_id: None, key: None, archive: None });
+        let key = match (&o.key_id, &o.key) {
+            (Some(id), Some(k)) => Some((id.as_str(), k.as_ref())),
+            (None, None) => None,
+            _ => return Err(invalid("a signed checkpoint needs both keyId and key")),
+        };
+        self.s.chain_checkpoint(&stream, upto.max(0) as u64, key, o.archive.unwrap_or(false)).map(ckpt_out).map_err(err)
+    }
+
+    #[napi]
+    pub fn chain_checkpoints(&self, stream: String) -> Result<Vec<CheckpointOut>> {
+        Ok(self.s.chain_checkpoints(&stream).map_err(err)?.into_iter().map(ckpt_out).collect())
+    }
+
+    /// The first row the chain still holds (1 until a checkpoint).
+    #[napi]
+    pub fn chain_first(&self, stream: String) -> Result<i64> {
+        self.s.chain_first(&stream).map(|x| x as i64).map_err(err)
     }
 
     // ------------------------------------------------------------------ maintenance
@@ -799,6 +1248,17 @@ impl Store {
             recovered_cut: s.recovered_cut as i64,
             lsn: s.lsn as i64,
             v3: s.v3,
+            cold_bytes: s.cold_bytes as i64,
+            cold_ram_bytes: s.cold_ram_bytes as i64,
+            set_keys: s.set_keys as i64,
+            vector_graphs: s.vector_graphs as u32,
+            graph_nodes: s.graph_nodes as u32,
+            vector_bytes: s.vector_bytes as i64,
+            graphs_used: s.graphs_used as u32,
+            graph_recall: s.graph_recall as f64,
+            graphs_parked: s.graphs_parked as u32,
+            prefilters: s.prefilters as u32,
+            prefilter_recall: s.prefilter_recall as f64,
         }
     }
 

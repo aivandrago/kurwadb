@@ -1,7 +1,7 @@
 # ADR 0017: Phase 3 — the whole dop state in the store
 
-* **Status:** proposed (2026-12-22: phase 3 = all of dop's state in the store, needed for cluster HA in
-  Kubernetes)
+* **Status:** in progress (2026-12-22: phase 3 = all of dop's state in the store, needed for cluster HA in
+  Kubernetes); step 0 done 2026-12-23, step 1 built 2026-12-25 (§5.1: three parts, each off unless named; none live)
 * **Date:** 2026-12-22
 * **Builds on:** ADR 0004 §5 (the dual-write → side-by-side → flip pattern, used again for every step here),
   [ADR 0016](0016-distributed-mode.md) (cluster mode; what must be linearizable), ADR 0015 (secret guard),
@@ -150,6 +150,8 @@ so this works without a new storage model; what it would still need:
   removed or archived while the remaining chain still verifies from the checkpoint. Not in step 0.
 * **Data residency.** The store and its backups must stay in the country of the clinics (e.g. Russia) where the law
   requires it: one server per jurisdiction, no replication or backup copy across borders.
+* **Access:** tenants, the application's principal and the per-tenant chain policies are in
+  [ADR 0019](0019-access-policies-and-atomic-operations.md) §7.2.
 * **Load.** Group commit (one sync per window for many writers) and the composite indexes are what makes this
   cheaper than rows in the main database; to be measured on a copy of a real trail before anything is decided.
 
@@ -162,8 +164,10 @@ so this works without a new storage model; what it would still need:
   `tele.poller_hour`, `tele.poller_day`; `kn.chunks`, `kn.files`, `kn.repos`, `kn.combines`, `kn.distinct`;
   `cfg.versions`, `cfg.meta`, `cfg.connections`; `auth.users`, `auth.tokens`, `auth.devices`, `auth.jwks`;
   `host.profiles`, `host.prefs`, `host.licence`.
-* **Append-only tables become chains** where order and tamper-evidence matter: `work_events`, `session_events`,
-  `machine_events`, `poller_run` (the last with `keep_last`, not a chain — telemetry need not be tamper-evident).
+* **Append-only tables become chains** where order and tamper-evidence matter: `work_events`, `session_events`.
+  Telemetry that SQLite deletes by age needs no chain (a chain cannot drop a row): `poller_run` is a ring
+  (`keep_last`), `machine_events` records with an ordered index (step 1, §5.1). `session_events` is both: records
+  (trimmed and swept with SQLite) and a chain of every event as it came, without its text (§5.1).
 * Body = the row as canonical JSON (as phase 2 does); indexed fields = the SQLite indexes, as composite indexes.
 * `seen` keys are `<source>\0<id>`; `seen?` is a point read; this is the effect ledger of ADR 0004 §5.5.
 
@@ -187,6 +191,160 @@ SQLite for that part. Each step is its own `DOP_STORE_DUAL` part and its own pul
 | 8 | remove SQLite from the write path (§8) | after every part has been flipped for one release | 1 |
 
 Total ≈ 16–18 weeks of work (*estimate*), not counting the cluster mode itself (ADR 0016).
+
+### 5.1 Step 1: where it stands (2026-12-25)
+
+Step 1 is split in three pull requests, one `DOP_STORE_DUAL` part each, every one off unless named:
+
+| part | tables | status |
+|---|---|---|
+| `pollers` | `poller_run`, `poller_hour`, `poller_day` | **built** (dop, behind `DOP_STORE_DUAL=…,pollers`, off by default; not live) |
+| `fleet` | `machines`, `machine_events`, `machine_gauge` | **built** (dop, `DOP_STORE_DUAL=…,fleet`, off by default; not live) |
+| `sessions` | `session_events` (records + a chain) | **built** (dop, `DOP_STORE_DUAL=…,sessions`, off by default; not live) |
+
+**Layout of `pollers`** (the phase-2 pattern: triggers → `store_outbox` → applied by the process that holds the
+store; copy in one `BEGIN IMMEDIATE`; counts and SHA-256 per table; side-by-side reads in Health):
+
+* `tele.poller_run`: the row as the body, id = SQLite's id, a **ring** (`keepLast: { by: ['component'], keep: 50 }`),
+  so the store trims exactly as SQLite's `addPollerRun` does, in the same write as the run that pushes the oldest out.
+* `tele.poller_hour`, `tele.poller_day`: a **unique key** `(component, hour | day)` (the SQLite primary key; the record
+  id comes from a **sequence** and is found again by the key), **ordered indexes** both ways — `(hour | day, component)`
+  for "every component since", `(component, hour | day)` for one component.
+* `tele.poller_last`: the newest day row of each component (unique key `component`), kept in the same apply as the
+  day rows, for the stats.
+* Reads compared: the runs of a component, the hours and days since a time (all components or one), the poller stats
+  (today's counts and the newest day of each component; now sorted by component, ties to the newer day).
+* With `DOP_STORE_READ=pollers` the store answers them like the phase-2 parts (a week without a difference first).
+* **Format:** the first copy sets schemas, so the store becomes `KWS3` (§3.1): an older store module refuses it.
+  A store module without step 0 cannot hold the part (it is refused, named in Health, dop goes on with SQLite).
+
+**Measured** (*measured* 2026-12-25, `bench/dop/pollers.js` on a copy of a live profile: 805 runs, 2 279 hours, 114
+days, 17 components; ×10 = 170 components with the same rows; dop's image on the build server; p50 / p99; the second
+of two runs, after `tele.poller_last` was added — the first run's other rows were within the noise of these):
+
+| | ×1 SQLite | ×1 store | ×10 SQLite | ×10 store |
+|---|---|---|---|---|
+| runs of a component (50) | 107 / 226 µs | **92 / 203 µs** | 105 / 183 µs | 106 / **169** µs |
+| 24 hours, every component | **535** / 1303 µs | 579 / **1043** µs | **5.57** / 11.9 ms | 6.67 / **11.2** ms |
+| 24 hours of one component | 47 / 83 µs | **42 / 66 µs** | **43** / 93 µs | 51 / **89** µs |
+| 30 days, every component | **215** / 485 µs | 222 / **350** µs | **2.19 / 4.12** ms | 2.49 / 4.17 ms |
+| stats: every day record read | **103 / 241 µs** | 271 / 774 µs | **0.90 / 1.86** ms | 2.63 / 4.48 ms |
+| stats: `tele.poller_last` (one record a component) | 103 / 241 µs | **67 / 122 µs** | 0.90 / 1.86 ms | **0.63 / 0.88 ms** |
+| record a run (day + hour upsert, run, ring) | 590 / 2181 µs (fsync) | **240 / 703 µs** (applied, group commit) | 645 / 1391 µs | **321 / 886 µs** |
+| copy | | 79 ms | | 675 ms |
+
+The stats were 1.5–3.5× slower while the store read every day record to find each component's newest; with
+`tele.poller_last` (the newest day row of each component, kept in the same apply as the day rows; the stats read it
+and today's rows) they are faster than SQLite. The pass line of step 1 (§9: Health telemetry pages not slower at p99)
+holds within the noise (30 days at ×10: +1%); at p50 the lists of every component are 4–20% slower (their bodies are
+parsed in JavaScript; SQLite gives objects). The memory the copy adds (+20 MB at ×1, +100 MB at ×10, mostly the
+benchmark's rows and JSON in JavaScript) is to be measured in dop as phase 2 did before the part goes live.
+
+**Layout of `fleet`** (what skt-agent reports from plain machines; same pattern):
+
+* `tele.machines`: the last report of each machine, unique key `(workspace, source, node)`, an ordered index of the
+  same fields (a source's machines by node); the record id comes from a sequence.
+* `tele.machine_events`: SQLite's id, an ordered index `(workspace, source, node, at)`; the newest 200 since a time
+  are read descending (events of one time: the later id first; dop's SQLite query now orders the same way). Records,
+  not a chain: SQLite deletes them after a year and when a machine is forgotten.
+* `tele.machine_gauge_day`: the quarter-hour gauge as **one record per machine and UTC day** (`[slot, improvement]`
+  pairs, up to 96), unique key and ordered index `(workspace, source, node, day)`; a changed slot is applied as its
+  day made again from SQLite. One record a slot (the SQLite row) was measured first and lost (below).
+* Reads compared: a source's machines, a machine's events and gauge since a time.
+
+**Measured** (*measured* 2026-12-25, `bench/dop/fleet.js` on a copy of a live profile: 3 machines, 28 events, 2 286
+gauge slots; ×10 and ×100 repeat every machine; dop's base image on the build server, the step-0 store module;
+p50 / p99):
+
+| | ×1 SQLite | ×1 store | ×100 SQLite | ×100 store |
+|---|---|---|---|---|
+| a source's machines (report parsed) | 36 / 76 µs | **17 / 43 µs** | **1.09** / 2.34 ms | 1.21 / 2.39 ms |
+| 24 h of every machine of a source (dashboard) | 562 / 1197 µs | **183 / 467 µs** | 50.1 / 73.0 ms | **20.7 / 28.8 ms** |
+| 24 h of one machine (server page) | 186 / 430 µs | **72 / 333 µs** | 152 / 245 µs | **60 / 96 µs** |
+| 30 days of one machine | 873 / 2107 µs | **223 / 848 µs** | 861 / 2001 µs | **249 / 904 µs** |
+| record a report (machine, gauge, 2 events, retention) | 783 / 1805 µs (fsync) | **251 / 1031 µs** (applied) | 20.9 / 31.5 ms | **0.43 / 1.24 ms** |
+| copy | | 38 ms | | 1.25 s |
+| store opened alone (RSS) | | +1.9 MB | | +15.4 MB |
+
+At ×10 (30 machines in one source) the machines list is the one read where the store is slower at p99
+(254 → 602 µs; p50 154 → 147 µs). With one record a gauge slot the store was 1.5–2× slower than SQLite on the 30-day
+read (×1 1.30 ms p50 against 0.85) and held **+402 MB** opened alone at ×100 (228 600 records) against +15.4 MB with
+day records: records are not free in memory (fields, unique key, two indexes each), so telemetry slots go in buckets.
+
+**Layout of `sessions`** (the events of each task's worker session):
+
+* `agent.session_events` records: SQLite's seq, the row as the body; ordered indexes `(task, seq)`,
+  `(task, step, seq)`, `(seq)`. Old output that loses its text (the 5 MB a session limit) and swept sessions change and
+  leave the records with SQLite.
+* `agent.session_events` chain: one row per event as it came — kind, step, stream, ref, data, size and the SHA-256 of
+  the text, not the text (trimmed later). dop applies the outbox right after it writes an event, so the hash is of the
+  text the event had. A copy made again continues the chain and leaves out events it has (known by seq, time and task:
+  SQLite gives a seq again once a sweep empties the table).
+* `agent.session_heads`: the newest seq of each task (unique `task`, ordered index `(seq)`), kept with every event
+  applied: the live view asks "which tasks changed since seq N" every few seconds.
+* Reads compared: the events of a task (a page after a cursor, of one step), the heads, the newest seq.
+
+**Measured** (*measured* 2026-12-25, `bench/dop/sessions.js`, same copy: 305 events of 5 tasks, 191 kB of text;
+×10, ×100 repeat every task; p50 / p99):
+
+| | ×1 SQLite | ×1 store | ×100 SQLite | ×100 store |
+|---|---|---|---|---|
+| events of a task (all) | 215 / 773 µs | 220 / **706** µs | **206 / 812** µs | 250 / 835 µs |
+| a page of 500 after a cursor | **193 / 709** µs | 221 / 873 µs | **220 / 772** µs | 265 / 1225 µs |
+| events of one step | 71 / **390** µs | **44** / 459 µs | 77 / **313** µs | **49** / 431 µs |
+| heads (tasks changed since) | 23 / 44 µs | **5 / 11 µs** | 963 / 1526 µs | **5 / 12 µs** |
+| newest seq | 7.5 / 20 µs | **2.5 / 3.5 µs** | 5.1 / 15 µs | **2.5 / 3.4 µs** |
+| record an event (event + session row; record + chain row + head) | 581 / **1287** µs (fsync) | **391** / 1803 µs (applied) | **284 / 1103** µs | 392 / 1358 µs |
+| copy | | 48 ms | | 1.95 s |
+| chain: bytes a row on disk; verify | | 320 B; 1.3 ms | | 381 B; 34 ms (31 030 rows) |
+| store opened alone (RSS) | | +3.1 MB | | **+73.6 MB** (19 MB of text) |
+
+Pages of events are 15–60% slower at p99 in the store: every body is copied out of the store (`getBodies` clones the
+whole record, body, fields and text, before it copies the body) and parsed in JavaScript. The heads and the newest seq
+— what the live view polls — are 4–190× faster.
+
+**What step 1 asks of the store module** (none of it blocks the double write; all of it before the reads move or the
+parts go to cluster mode):
+
+1. **Record bodies out of memory.** Records keep their bodies in RAM: 19 MB of session text costs +74 MB opened. The
+   session bodies (and later chunk text, step 3) need ADR 0009's segments — bodies in a memory-mapped or read-on-demand
+   file, the index in RAM.
+2. **Body reads without a clone.** `getBodies` (Node) clones each record before it copies its body; a borrowed read of
+   the body only, and the rows packed across N-API as the chain reads are since the audit-tail work, is what the page reads miss.
+3. **Chain retention.** A chain is never trimmed (§3.2): the sessions chain grows by about 350 bytes on disk and 16 bytes
+   in memory an event, forever. Segments closed by a signed checkpoint (last hash, count, time), so old segments can be
+   archived and the rest still verifies, are needed before months of sessions.
+4. All three parts need the step-0 module (schemas, unique keys, ordered indexes, sequences): the store becomes `KWS3` at
+   the first copy, as for `pollers`.
+
+**The three needs, built (2026-12-25; kurwadb, not in dop's image yet).** Measured on a read-only copy of the live
+profile in dop's image on the build server (`bench/dop/sessions.js … cold`, `fleet.js`; PERFORMANCE.md, "Phase 3 store
+needs"):
+
+1. **Bodies out of memory:** schema option `coldBodies` (refused together with `sealed`). A compaction writes the
+   bodies of such collections to `bodies-<gen>.seg` (`KBS1`, CRC-checked, memory-mapped, `MADV_RANDOM`); memory keeps
+   their place (12 B a record). Bodies written since stay in memory until the next compaction, which starts by itself
+   past 4 MiB of them. A snapshot with a cold collection is `KWS4` (older modules refuse it, the `KWS3` trap again);
+   without one it stays `KWS3`. ×100 sessions opened alone: **+73.5 → +46.7 MB** (25 MB of bodies in the segment; after
+   reading every body the anonymous memory is +48.7 MB, the rest is the file's page cache). The other 46 MB is the
+   records' indexes (three composite indexes a record with the field names as strings): the next step if it matters.
+2. **Borrowed body reads:** `bodies_each` / `list_index_bodies` visit each body in place; Node `getBodies` is one
+   packed text, `getJson` / `listIndexJson` one JSON array parsed once. Pages p50 are now at SQLite's (210 vs 220 µs a
+   task, 233 vs 220 µs a page of 500); **p99 is still 1.3–1.6× SQLite's** (1.0–1.2 ms vs 0.7–0.8 ms), from parsing a
+   large array in one piece: the pass line "pages not slower at p99" is not met yet.
+3. **Chain retention:** `chainCheckpoint(stream, upto, { keyId, key, archive })` closes rows ≤ `upto` with a checkpoint
+   (seq, last hash, rows, time, previous checkpoint's id; HMAC-SHA-256 when a key is given) in `chain-<n>.ckpt`; the
+   closed rows go to an archive file or away, the rest still verifies from the checkpoint (`chainVerify(stream, keys)`
+   checks signatures). Crash-safe (the checkpoint is the commit point, the rewrite is redone at open). ×100: 30 030
+   rows closed in 24 ms, chain file 11.5 MB → 331 kB, verify 40 → 1.3 ms.
+
+**The index memory and the page p99 (2026-12-25, PERFORMANCE.md "Sessions: index memory and page p99").** Field names
+and text values are shared (one copy each in the store), and a schema can leave the per-field index out
+(`fieldIndex: false` / `no_field_index`; `list` then walks the records): ×100 sessions opened alone **+46.9 → +20.5
+MB**. Pages are made as Latin-1 JSON in parts of ~48 kB: the step pages are under SQLite's p99 at ×100, the task pages
+0.7–1.1× and the pages of 500 1.1–1.27× of SQLite's p99 (were 1.3–1.6×), p50 20–25% under SQLite's; at ×1 all under.
+A store with a `fieldIndex: false` schema is refused by older modules (a new schema part), like `KWS4`. dop uses
+`coldBodies`, `fieldIndex: false`, `listIndexJson` and signed checkpoints for the `sessions` part.
 
 ## 6. Linearizable in cluster mode
 

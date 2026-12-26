@@ -110,12 +110,21 @@ impl Log {
 impl Log {
     /// The frames in [from, to) with one read: (offset, payload) each, every checksum checked.
     pub fn read_span(&self, from: u64, to: u64) -> Result<Vec<(u64, Vec<u8>)>, Error> {
+        let mut out = Vec::new();
+        self.read_span_each(from, to, |o, body| {
+            out.push((o, body.to_vec()));
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// The frames of one span, each payload borrowed from one buffer (no copy a frame).
+    pub fn read_span_each(&self, from: u64, to: u64, mut visit: impl FnMut(u64, &[u8]) -> Result<(), Error>) -> Result<(), Error> {
         if to < from || to > self.len {
             return Err(Error::Corrupt(format!("{}: no frames at bytes {from}..{to}", self.path.display())));
         }
         let mut buf = vec![0u8; (to - from) as usize];
         self.file.read_exact_at(&mut buf, from).map_err(|e| Error::io(&self.path, e))?;
-        let mut out = Vec::new();
         let mut p = 0usize;
         while p < buf.len() {
             let bad = || Error::Corrupt(format!("{}: no frame at byte {}", self.path.display(), from + p as u64));
@@ -126,10 +135,10 @@ impl Log {
             if crc32fast::hash(body) != crc {
                 return Err(Error::Corrupt(format!("{}: checksum of the frame at byte {} does not match", self.path.display(), from + p as u64)));
             }
-            out.push((from + p as u64, body.to_vec()));
+            visit(from + p as u64, body)?;
             p += HEADER + len;
         }
-        Ok(out)
+        Ok(())
     }
 }
 

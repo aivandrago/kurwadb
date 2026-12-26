@@ -1,0 +1,5 @@
+{"run":1,"machine":"build server: KVM guest, AMD EPYC 7K62, 6 vCPU, containers 3 CPUs at low priority","engine": "py-bare", "runtime": "python 3.12.16", "rssMb": 24.7265625, "threads": 6, "idleCpuMs": 40, "idleS": 60}
+{"run":2,"machine":"build server: KVM guest, AMD EPYC 7K62, 6 vCPU, containers 3 CPUs at low priority","engine": "py-bare", "runtime": "python 3.12.16", "rssMb": 24.8203125, "threads": 6, "idleCpuMs": 0, "idleS": 0}
+{"run":3,"machine":"build server: KVM guest, AMD EPYC 7K62, 6 vCPU, containers 3 CPUs at low priority","engine": "py-bare", "runtime": "python 3.12.16", "rssMb": 24.7109375, "threads": 6, "idleCpuMs": 10, "idleS": 0}
+{"run":4,"machine":"build server: KVM guest, AMD EPYC 7K62, 6 vCPU, containers 3 CPUs at low priority","engine": "py-bare", "runtime": "python 3.12.16", "rssMb": 24.92578125, "threads": 6, "idleCpuMs": 0, "idleS": 0}
+{"run":5,"machine":"build server: KVM guest, AMD EPYC 7K62, 6 vCPU, containers 3 CPUs at low priority","engine": "py-bare", "runtime": "python 3.12.16", "rssMb": 24.671875, "threads": 6, "idleCpuMs": 0, "idleS": 0}

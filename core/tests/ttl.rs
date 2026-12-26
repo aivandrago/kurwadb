@@ -17,7 +17,7 @@ fn never() -> Options {
 fn doc(fields: &[(&str, Val)], text: &str, expires_at: i64) -> DocIn {
     DocIn {
         body: b"{}".to_vec(),
-        fields: fields.iter().map(|(n, v)| (n.to_string(), v.clone())).collect(),
+        fields: fields.iter().map(|(n, v)| ((*n).into(), v.clone())).collect(),
         text: if text.is_empty() { vec![] } else { vec![(1.0, text.into())] },
         expires_at,
         ..Default::default()

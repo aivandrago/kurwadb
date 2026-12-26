@@ -1,0 +1,5 @@
+{"run":1,"machine":"build server: KVM guest, AMD EPYC 7K62, 6 vCPU, containers 3 CPUs at low priority","engine":"node-bare","runtime":"node v22.24.0","rssMb":42.54296875,"threads":7,"idleCpuMs":0,"idleS":60}
+{"run":2,"machine":"build server: KVM guest, AMD EPYC 7K62, 6 vCPU, containers 3 CPUs at low priority","engine":"node-bare","runtime":"node v22.24.0","rssMb":42.55078125,"threads":7,"idleCpuMs":0,"idleS":0}
+{"run":3,"machine":"build server: KVM guest, AMD EPYC 7K62, 6 vCPU, containers 3 CPUs at low priority","engine":"node-bare","runtime":"node v22.24.0","rssMb":42.46484375,"threads":7,"idleCpuMs":0,"idleS":0}
+{"run":4,"machine":"build server: KVM guest, AMD EPYC 7K62, 6 vCPU, containers 3 CPUs at low priority","engine":"node-bare","runtime":"node v22.24.0","rssMb":42.54296875,"threads":7,"idleCpuMs":0,"idleS":0}
+{"run":5,"machine":"build server: KVM guest, AMD EPYC 7K62, 6 vCPU, containers 3 CPUs at low priority","engine":"node-bare","runtime":"node v22.24.0","rssMb":42.54296875,"threads":7,"idleCpuMs":0,"idleS":0}

@@ -13,7 +13,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::enc::{R, W};
-use crate::{get_val, put_val, Doc, Error, Val};
+use crate::{get_val, put_val, Doc, Error, Name, Val};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Unique {
@@ -44,6 +44,14 @@ pub struct Schema {
     pub sealed: bool,
     /// A ring: keep only the newest `keep` records (highest ids) of each group, trimmed in the same write.
     pub keep_last: Option<Ring>,
+    /// Record bodies on disk, not in memory (ADR 0017 §5.1 need 1): at each compaction the bodies go to a
+    /// memory-mapped segment file (`bodies-<generation>.seg`), memory keeps their place; bodies written since stay
+    /// in memory until the next compaction. Fields, text and vectors stay in memory as before.
+    pub cold_bodies: bool,
+    /// No per-field index (the one `Store::list` reads): a collection read only through its schema's ordered indexes,
+    /// unique keys and ids does not need it, and it costs an entry per field of every record. `list` on such a
+    /// collection walks its records instead (same answer, slower).
+    pub no_field_index: bool,
 }
 
 /// Groups by the values of `by` (none: the whole collection is one group). A record without one of the fields is
@@ -60,6 +68,8 @@ const T_TTL: u8 = 2;
 const T_INDEX: u8 = 3;
 const T_SEALED: u8 = 4;
 const T_RING: u8 = 5;
+const T_COLD: u8 = 6;
+const T_NO_FIELD_INDEX: u8 = 7;
 
 pub(crate) fn encode(s: &Schema, w: &mut W) {
     w.uv(s.version as u64);
@@ -83,6 +93,12 @@ pub(crate) fn encode(s: &Schema, w: &mut W) {
     }
     if s.sealed {
         w.u8(T_SEALED);
+    }
+    if s.cold_bodies {
+        w.u8(T_COLD);
+    }
+    if s.no_field_index {
+        w.u8(T_NO_FIELD_INDEX);
     }
     if let Some(r) = &s.keep_last {
         w.u8(T_RING).uv(r.keep).uv(r.by.len() as u64);
@@ -120,6 +136,8 @@ pub(crate) fn decode(r: &mut R) -> Result<Schema, Error> {
             }
             T_TTL => s.ttl_ms = r.i64()?,
             T_SEALED => s.sealed = true,
+            T_COLD => s.cold_bodies = true,
+            T_NO_FIELD_INDEX => s.no_field_index = true,
             T_RING => {
                 let keep = r.uv()?;
                 let n = r.uv()? as usize;
@@ -144,6 +162,9 @@ pub(crate) fn decode(r: &mut R) -> Result<Schema, Error> {
 }
 
 pub(crate) fn validate(s: &Schema) -> Result<(), Error> {
+    if s.sealed && s.cold_bodies {
+        return Err(Error::Invalid("a sealed collection keeps its bodies in memory (cold_bodies is not for sealed values)".into()));
+    }
     if let Some(r) = &s.keep_last {
         if r.keep == 0 || r.by.iter().any(|f| f.is_empty()) {
             return Err(Error::Invalid("a ring keeps 1 or more records a group".into()));
@@ -172,9 +193,9 @@ pub(crate) fn validate(s: &Schema) -> Result<(), Error> {
 }
 
 /// The key of a record under a unique key: None when a field is missing or the record is left out by `unless`.
-pub(crate) fn key_of(fields: &[(String, Val)], u: &Unique) -> Result<Option<Vec<Val>>, Error> {
+pub(crate) fn key_of(fields: &[(Name, Val)], u: &Unique) -> Result<Option<Vec<Val>>, Error> {
     if let Some((f, v)) = &u.unless {
-        if fields.iter().any(|(n, x)| n == f && x == v) {
+        if fields.iter().any(|(n, x)| **n == **f && x == v) {
             return Ok(None);
         }
     }
@@ -182,10 +203,10 @@ pub(crate) fn key_of(fields: &[(String, Val)], u: &Unique) -> Result<Option<Vec<
 }
 
 /// The values of `names` in a record, one each: None when one is missing; several values of one is an error.
-pub(crate) fn tuple_of(fields: &[(String, Val)], names: &[String], what: &str, name: &str) -> Result<Option<Vec<Val>>, Error> {
+pub(crate) fn tuple_of(fields: &[(Name, Val)], names: &[String], what: &str, name: &str) -> Result<Option<Vec<Val>>, Error> {
     let mut key = Vec::with_capacity(names.len());
     for f in names {
-        let mut it = fields.iter().filter(|(n, _)| n == f);
+        let mut it = fields.iter().filter(|(n, _)| **n == **f);
         let Some((_, v)) = it.next() else { return Ok(None) };
         if it.next().is_some() {
             return Err(Error::Invalid(format!("field \"{f}\" of {what} \"{name}\" has more than one value")));
@@ -196,12 +217,12 @@ pub(crate) fn tuple_of(fields: &[(String, Val)], names: &[String], what: &str, n
 }
 
 /// The entries of a record in an index.
-pub(crate) fn index_key(fields: &[(String, Val)], x: &Index) -> Option<Vec<Val>> {
+pub(crate) fn index_key(fields: &[(Name, Val)], x: &Index) -> Option<Vec<Val>> {
     tuple_of(fields, &x.fields, "index", &x.name).ok().flatten()
 }
 
 /// The group of a record in a ring.
-pub(crate) fn ring_key(fields: &[(String, Val)], r: &Ring) -> Option<Vec<Val>> {
+pub(crate) fn ring_key(fields: &[(Name, Val)], r: &Ring) -> Option<Vec<Val>> {
     tuple_of(fields, &r.by, "ring", "keep_last").ok().flatten()
 }
 
@@ -221,8 +242,8 @@ pub(crate) fn build_indexes(s: &Schema, docs: &HashMap<u64, Doc>) -> Vec<BTreeSe
 pub(crate) fn succ(v: &Val) -> Val {
     match v {
         Val::Int(i) if *i < i64::MAX => Val::Int(i + 1),
-        Val::Int(_) => Val::Str(String::new()),
-        Val::Str(s) => Val::Str(format!("{s}\u{0}")),
+        Val::Int(_) => Val::Str("".into()),
+        Val::Str(s) => Val::Str(format!("{s}\u{0}").into()),
     }
 }
 

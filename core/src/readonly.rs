@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::enc::W;
-use crate::{chain, decode_ops, log, now_ms, put_val, text, wal_name, Doc, Error, Inner, Op, Shared, Store, Val};
+use crate::{chain, decode_ops, log, now_ms, put_val, text, wal_name, Atoms, Doc, Error, Inner, Op, Shared, Store, Val};
 
 #[derive(Clone, Debug)]
 pub struct ReadOptions {
@@ -198,13 +198,14 @@ impl Store {
         ids.sort();
         for id in ids {
             let d = &c.docs[id];
-            body += d.body.len() as u64;
+            let b = g.body_bytes(c, d);
+            body += b.len() as u64;
             textb += d.text.iter().map(|(_, t)| t.len() as u64).sum::<u64>();
             for (n, _) in &d.fields {
-                *fields.entry(n.as_str()).or_default() += 1;
+                *fields.entry(&**n).or_default() += 1;
             }
             // the same bytes as the snapshot writes for a record
-            rec.u64(d.id).bytes(&d.body).uv(d.fields.len() as u64);
+            rec.u64(d.id).bytes(b).uv(d.fields.len() as u64);
             for (n, v) in &d.fields {
                 rec.str(n);
                 put_val(&mut rec, v);
@@ -239,9 +240,9 @@ impl Store {
         let g = self.lock();
         let Some(c) = g.colls.get(coll) else { return vec![] };
         let mut out: Vec<(Val, usize)> = Vec::new();
-        let lo = (field.to_string(), Val::Int(i64::MIN), 0u64);
+        let lo: (crate::Name, Val, u64) = (field.into(), Val::Int(i64::MIN), 0u64);
         for (n, v, _) in c.idx.range(lo..) {
-            if n != field {
+            if &**n != field {
                 break;
             }
             match out.last_mut() {
@@ -329,6 +330,7 @@ fn open_once(dir: &Path, o: &ReadOptions) -> Result<(Inner, OpenReport, bool), A
         schemas: HashMap::new(),
         seqs: BTreeMap::new(),
         migrations: BTreeMap::new(),
+        sets: BTreeMap::new(),
         analyzer: text::Analyzer::default(),
         #[cfg(feature = "embed")]
         embedder: None,
@@ -340,6 +342,10 @@ fn open_once(dir: &Path, o: &ReadOptions) -> Result<(Inner, OpenReport, bool), A
         read_only: true,
         lsn: 0,
         v3: false,
+        seg: None,
+        cold_ram: 0,
+        atoms: Atoms::default(),
+        vopts: Default::default(),
     };
     let mut rep = OpenReport::default();
     if before.is_some() {
@@ -412,7 +418,7 @@ fn seed<'a>(inner: &Inner, rep: &'a mut OpenReport, coll: &str, id: u64) -> &'a 
     let h = rep.history.entry((coll.to_string(), id)).or_default();
     if h.is_empty() {
         if let Some(d) = inner.colls.get(coll).and_then(|c| c.docs.get(&id)) {
-            h.push(Version { frame: None, doc: Some(d.clone()) });
+            h.push(Version { frame: None, doc: Some(inner.doc_out(coll, d)) });
         }
     }
     h
@@ -455,6 +461,6 @@ fn account(inner: &Inner, rep: &mut OpenReport, frame: u64, op: &Op, history: bo
         Op::CacheDel { .. } => rep.cache_deletes += 1,
         Op::CounterSet { .. } => rep.counter_sets += 1,
         Op::ChainRow { .. } => rep.chain_rows += 1,
-        Op::Format { .. } | Op::SchemaSet { .. } | Op::SeqSet { .. } | Op::Migrated { .. } => {}
+        Op::Format { .. } | Op::SchemaSet { .. } | Op::SeqSet { .. } | Op::Migrated { .. } | Op::SetPut { .. } | Op::SetDel { .. } | Op::SetDrop { .. } => {}
     }
 }

@@ -6,6 +6,8 @@
 * **Date:** 2026-12-22
 * **Relates to:** ADR 0001 (the Elixir leaderless cluster, kept as a record), ADR 0004 (the embedded core, §5.5 step D),
   ADR 0005 (read-only inspection), ADR 0009 (segments), ADR 0012 (model ids), ADR 0013 (change feeds).
+* **Access:** who may call what, and the atomic operations (claims, state steps, debits) commands carry — [ADR
+  0019](0019-access-policies-and-atomic-operations.md): principals checked at the leader, write policies at apply.
 * **Reverses:** the "no distributed cluster for now" line of ADR 0004 §2.1 and of the first draft of
   [POSITIONING.md](../POSITIONING.md).
 

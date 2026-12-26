@@ -122,7 +122,7 @@ fn as_ms(n: f64) -> Option<i64> {
 /// When the record was last changed, as far as it says: an indexed time field, else a time field of its JSON body.
 pub fn record_time(d: &Doc) -> Option<i64> {
     for name in TIME_NAMES {
-        if let Some((_, Val::Int(i))) = d.fields.iter().find(|(n, _)| n == name) {
+        if let Some((_, Val::Int(i))) = d.fields.iter().find(|(n, _)| &**n == *name) {
             if let Some(t) = as_ms(*i as f64) {
                 return Some(t);
             }
@@ -151,20 +151,20 @@ pub fn record_time(d: &Doc) -> Option<i64> {
 fn val_str(v: &Val) -> String {
     match v {
         Val::Int(i) => i.to_string(),
-        Val::Str(s) => s.clone(),
+        Val::Str(s) => s.to_string(),
     }
 }
 
 fn val_json(v: &Val) -> Value {
     match v {
         Val::Int(i) => json!(i),
-        Val::Str(s) => json!(s),
+        Val::Str(s) => json!(&**s),
     }
 }
 
 fn parse_field(s: &str) -> Result<(String, Val), String> {
     let (n, v) = s.split_once('=').ok_or_else(|| format!("--field {s}: name=value"))?;
-    Ok((n.to_string(), v.parse::<i64>().map(Val::Int).unwrap_or_else(|_| Val::Str(v.to_string()))))
+    Ok((n.to_string(), v.parse::<i64>().map(Val::Int).unwrap_or_else(|_| Val::Str(v.into()))))
 }
 
 fn preview_of(m: &Masker, d: &Doc) -> String {
@@ -495,7 +495,7 @@ fn ls(cx: &Ctx, o: &Opened, coll: &str, prefix: &str, limit: usize, cursor: Opti
                     continue;
                 }
                 let Some(d) = s.get(&c, id) else { continue };
-                if !filters.iter().all(|(fname, fv)| d.fields.iter().any(|(n, v)| n == fname && v == fv)) {
+                if !filters.iter().all(|(fname, fv)| d.fields.iter().any(|(n, v)| **n == **fname && v == fv)) {
                     continue;
                 }
                 if n == limit {
@@ -507,7 +507,7 @@ fn ls(cx: &Ctx, o: &Opened, coll: &str, prefix: &str, limit: usize, cursor: Opti
                 let fields: Vec<String> = d.fields.iter().map(|(n, v)| format!("{n}={}", cx.m.text(&val_str(v)))).collect();
                 let pv = preview.then(|| preview_of(&cx.m, &d));
                 if cx.json {
-                    let mut e = json!({"id": id, "bytes": d.body.len(), "updated": record_time(&d), "fields": d.fields.iter().map(|(n, v)| json!([n, val_json(v)])).collect::<Vec<_>>()});
+                    let mut e = json!({"id": id, "bytes": d.body.len(), "updated": record_time(&d), "fields": d.fields.iter().map(|(n, v)| json!([&**n, val_json(v)])).collect::<Vec<_>>()});
                     if let Some(p) = &pv {
                         e["preview"] = json!(clip(p, 200));
                     }
@@ -660,7 +660,7 @@ fn get(cx: &Ctx, o: &Opened, coll: &str, key: &str, raw: bool, full: bool, histo
             if cx.json {
                 print_json(&json!({
                     "collection": c, "id": id, "bytes": d.body.len(), "updated": record_time(&d),
-                    "fields": d.fields.iter().map(|(n, v)| json!([n, val_json(v)])).collect::<Vec<_>>(),
+                    "fields": d.fields.iter().map(|(n, v)| json!([&**n, val_json(v)])).collect::<Vec<_>>(),
                     "text": d.text.iter().map(|(w, t)| json!({"weight": w, "text": cx.m.text(t)})).collect::<Vec<_>>(),
                     "vector": vec.as_ref().map(|v| vector_json(v, full)),
                     "body": cx.m.value(&d.body).to_json(),

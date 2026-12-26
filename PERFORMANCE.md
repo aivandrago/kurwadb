@@ -745,6 +745,29 @@ tail of SQLite with `DESC LIMIT` is the fix the API takes now and stays the read
 chain is kept for appends (4.6× faster) and verification (13× faster). Hybrid search stays slower than text at ×10 and
 is not what reads move to.
 
+### The audit tail, again (measured 2026-12-25)
+
+`bench/dop/tail.js` on a newer copy of the same live profile (12 486 audit rows, data 146 B a row on average; ×10:
+124 860 rows, the real rows again with new seq, prev and hash), in dop's image on the build server, 2000 reads a line,
+three rounds (the range over the rounds):
+
+| last 300 rows | ×1 p50 | ×1 p99 | ×10 p50 | ×10 p99 |
+|---|---|---|---|---|
+| SQLite `ORDER BY seq DESC LIMIT 300` (the API today) | 447–474 µs | 1.08–1.18 ms | 454–493 µs | 0.95–1.26 ms |
+| store, objects made in native code (eight properties a row; the read until now) | 1051–1097 µs | 1.6–2.2 ms | 1048–1060 µs | 1.6–2.9 ms |
+| store, packed: one text and two typed arrays across N-API, sliced into objects in JavaScript | 506–526 µs | 4.4–6.0 ms | 463–533 µs | 3.9–4.2 ms |
+| **store `chainRead`: packed + the window of newest rows** | **1.6–2.1 µs** | 3.7–8.9 µs | **2.0–2.8 µs** | 3.5–5.9 µs |
+| the same, one row appended before each read (500 reads) | **20.1 µs** | 42.8 µs | **17.6 µs** | 45.4 µs |
+| the same, the first read after the store opened (30 opens) | **214 µs** | max 248 µs | **271 µs** | max 409 µs |
+
+Where the 4 µs a row went: the objects. Eight properties set one by one from native code cost about 3.5 µs a row;
+reading the span and decoding the rows (now borrowed from the read buffer, no copy a frame and no string a field
+until the binding) is a small part. Packing every string of the rows into one text with the end of each field in
+UTF-16 units halves it, to SQLite's time, but not below. Chain rows never change once written, so the binding keeps
+the newest rows it read (1024 a chain by default, `chainCache`; frozen objects shared by the reads) and a tail read
+again asks the store only for the rows written since. Target (≤ 0.47 ms p50, ×1 and ×10): **met** — 2 µs
+for a repeated tail, 18–20 µs while the chain grows, and 214–271 µs for the first read after an open.
+
 **Memory** (`bench/dop/mem.js`, the same copy, the steps of the first copy in dop): addon 1.6–1.9 MB, model loaded
 (vocabulary) 3.9 MB, facts and learned records with vectors +10.9 MB of which most are model pages read while
 embedding, the two history chains +11.4 MB (mostly the benchmark's own hashing in JavaScript: OpenSSL's pages and the
@@ -764,3 +787,75 @@ anything for):
 | the store's own analysis, the text as given | 0.913 | 44 | 0.57 | 79 | 2 of 2 |
 | the store's own analysis, the words SQLite is given | 0.917 | 42 | 0.57 | 82 | 2 of 2 |
 
+
+### Phase 3 store needs and the effect ledger (measured 2026-12-25, ADR 0017 §5.1 and step 2)
+
+The same live profile copied read-only (305 session events, 66 670 `seen` keys), in dop's image on the build server,
+one run each, before (main) and after (cold bodies, borrowed reads, chain checkpoints, key sets). p50 / p99:
+
+| sessions ×100 (30 500 events, 19 MB of text) | before | after |
+|---|---|---|
+| events of a task: SQLite | 317 / 856 µs | 220 / 710 µs |
+| events of a task: store | 287 / 1012 µs (`getBodies`) | **210** / 1041 µs (`listIndexJson`) |
+| a page of 500: SQLite | 205 / 786 µs | 220 / 786 µs |
+| a page of 500: store | 254 / 1033 µs | 233 / 1242 µs |
+| events of one step: store vs SQLite | 52 / 444 vs 81 / 312 µs | **45** / 589 vs 94 / 331 µs |
+| store opened alone (RSS) | +73.5 MB | **+46.7 MB** (bodies: 25 MB segment, mapped) |
+| chain file; verify | 11.5 MB; 35 ms | after a checkpoint at 30 030: **331 kB; 1.3 ms** (24 ms to close the rows) |
+
+At ×1 the store is within noise of before (+3.2 MB opened). Fleet ×1/×100 unchanged (no cold collections there).
+Page p99 in the store stays 1.3–1.6× SQLite's: one large JSON array parsed per read. Pages p50 are at SQLite's.
+
+**Key sets** (`bench/dop/dedup.js`, the live `seen` / `once_post` / `deny` as dop's `dedup` part lays them out):
+
+| ×1 (66 670 seen keys, 65 B a key) | SQLite | store |
+|---|---|---|
+| seen? (there) | 15.6 / 48.4 µs | **4.6 / 7.1 µs** |
+| seen? (not there) | 8.8 / 23.9 µs | **0.95 / 1.5 µs** |
+| denied? (3 keys) | 11.1 / 28.0 µs | **1.5 / 2.6 µs** |
+| mark seen, new key (fsync) | 315 / 2060 µs | **184 / 1258 µs** |
+| mark seen, already there | 287 / 1392 µs | **152 / 392 µs** |
+| memory | | **5.36 MB for 68 706 keys** (84 B a key; 30 000 keys ≤ 4 MB in the core test) |
+| store opened alone | | +6.4 MB RSS |
+
+Step 2's pass line for the embedded store (`seen?` p99 ≤ SQLite's; 30 000 keys ≤ 4 MB) is met. ×100 (6.7 million
+keys) was not run: the benchmark reads the table into JavaScript at once and ran out of heap; dop has 66 670.
+
+### Sessions: index memory and page p99 (measured 2026-12-25, ADR 0017 §5.1)
+
+The same live profile copied read-only (305 session events, 191 kB of text; ×100 = 30 500 events, 19 MB), dop's base
+image on the build server, the store opened alone in a second process. Page reads are timed **in turns** with
+SQLite's (store, SQLite, store, …; 5 000 each), so both see the same load on the machine; p99 of a single run still
+moves by 10–30% between runs, so three runs are shown.
+
+**Memory** (×100, store opened alone, RSS added):
+
+| layout | before (main 7ab4b8c) | after |
+|---|---|---|
+| bodies on disk (`coldBodies`) | +46.9 MB | **+27.6 MB** (names and text values shared) |
+| bodies on disk, no field index (`fieldIndex: false`, what dop uses) | — | **+20.5 MB** |
+
+What it took: every field name and text value is one shared copy (`Name = Arc<str>`, a table of distinct values
+dropped of unused ones at compaction), so the record, the field index and each composite index hold a pointer, not a
+string each; and a schema may leave out the per-field index (`list` then walks the records; the ordered indexes,
+unique keys and filters are as before). About 650 bytes a record remain (the record, three composite index entries,
+the body's place), from ~1 500.
+
+**Page reads** (×100, bodies on disk, no field index; `listIndexJson`; p50 / p99, three runs):
+
+| | SQLite | store before (main) | store after |
+|---|---|---|---|
+| events of a task (≤ 2 000) | 250–300 / 746–1 756 µs | 231 / 1 050 µs (SQLite 212 / 757 that run) | **191–231 / 799–1 232 µs** |
+| a page of 500 after a cursor | 233–268 / 697–814 µs | 208 / 963 µs (SQLite 262 / 943) | **184–198 / 888–963 µs** |
+| events of one step | 96–115 / 409–479 µs | 40 / 547 µs (SQLite 80 / 354) | **46–56 / 294–370 µs** |
+
+At ×1 every page read is at or under SQLite's p99 (task 603 vs 628 µs, page 648 vs 653, step 298 vs 315). At ×100
+the step pages are under SQLite's p99 in every run, the task pages within 0.7–1.1×, the pages of 500 1.1–1.27×
+(before: 1.3–1.6×); p50 is 20–25% under SQLite's everywhere. What the tail was, found by timing the parts alone:
+reading the ids is 40 µs at p99; the rest was making the text. Fixed: (1) the JSON text is Latin-1 — characters above
+U+00FF are written as `\uXXXX` (they are only in JSON strings) — so a page with one Cyrillic letter is no longer a
+two-byte string decoded from UTF-8 by N-API; (2) a page is cut into arrays of ~48 kB (a string over ~128 kB is a
+large object: fresh pages from the kernel); (3) the buffer is kept between calls. Tried and dropped: UTF-16 parts made
+in Rust and UTF-8 parts for non-Latin-1 bodies (both slower at p99), an external string (no gain). What is left at
+×100 is `JSON.parse` of the largest pages (100–200 kB of output text): SQLite hands over the text as it is; the next
+step would be to keep a large text field beside the JSON body instead of inside it.

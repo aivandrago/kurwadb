@@ -3,6 +3,8 @@
 * **Status:** proposed (2026-12-22); build after [ADR 0008](0008-episodic-task-memory.md)
 * **Date:** 2026-12-22
 * **Builds on:** ADR 0004 §2.2 (flat int8 index), §4 (memory at scale), §5.1 (chunks as vectors only).
+* **Extended by:** [ADR 0020](0020-vector-index.md) (2026-12-26): tier B built in RAM (codes of vector − mean, 4-bit
+  asymmetric query, recall measured on the searches made); HNSW built, on request only; the mapped segment not yet.
 
 ## 1. Context: what the index is today and what it costs
 
