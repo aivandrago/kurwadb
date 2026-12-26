@@ -24,7 +24,6 @@ replicated cluster.
   (knowledge) and step B (spend) are live in double-write mode since 2026-12-22; SQLite is still the record and answers
   reads; knowledge reads are eligible to move from 2026-12-29.
 * Read-only CLI `kurwa` for live inspection (ADR 0005).
-* The Elixir key-only cluster (ADR 0001, tag `v0.18.0`) stays in the repository, not maintained for dop.
 
 ## The primitives
 
@@ -160,9 +159,8 @@ true.
 
 ## What we deliberately do not do
 
-* **No multi-protocol frontends.** PostgreSQL, MySQL, MongoDB, SQL Server, Redis and 9P frontends were dropped for dop
-  (ADR 0004, 2026-12-20); the PostgreSQL, MySQL, MongoDB and SQL Server ones are removed from the code (ADR 0018,
-  2026-12-23). The cluster speaks one internal protocol through the binding (ADR 0016 §5.2).
+* **No multi-protocol frontends.** No PostgreSQL, MySQL, MongoDB, SQL Server, Redis or 9P protocol (ADR 0004,
+  2026-12-20). The cluster speaks one internal protocol through the binding (ADR 0016 §5.2).
 * **No large-scale vector search.** HNSW only beyond N (ADR 0009); no product quantization, no GPU, no billions.
 * **No model calls inside the engine** for memory extraction, summarisation or re-ranking; the only model in the
   engine is the static embedding model (≈ 6 µs a text).

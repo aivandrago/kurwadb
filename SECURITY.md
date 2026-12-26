@@ -10,5 +10,4 @@ get an answer to the report, and a fix and an advisory are published once it is 
 
 ## Supported versions
 
-Fixes go to the default branch (`main`). The embedded edition (`core/`, `bindings/node`, `cli/`) is the maintained
-one; the Elixir edition (tag `v0.18.0`) gets security fixes on a best-effort basis.
+Fixes go to the default branch (`main`): `core/`, `bindings/node` and `cli/`.

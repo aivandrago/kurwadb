@@ -4,14 +4,9 @@
   the many connectors (psql, mysql and the other CLI protocols) are not needed any more; what matters most is the
   fastest and best fit for dop"); phase 2 started 2026-12-22 with document chunks as option 1 (§5)
 * **Date:** 2026-12-20
-* **Amended by:** [ADR 0018](0018-remove-sql-and-mongo-frontends.md) (2026-12-23): the PostgreSQL, MySQL, MongoDB and
-  SQL Server frontends are removed from `main`; the "Nothing is deleted" bullet below no longer holds for them.
-* **Supersedes:** the multi-frontend direction for devops-operator; [ADR 0002](0002-valued-sets.md) (valued sets in the
-  cluster) and [ADR 0003](0003-kurwa-core-rust-for-agents.md) (kurwa-core with a server mode and wire protocols).
-  [ADR 0001](0001-key-only-distributed-set.md) stays the record of the Elixir cluster.
 * **Driver:** devops-operator ("dop"), a TypeScript process that keeps its state in SQLite today.
 
-As in ADR 0002 and 0003, a number marked *measured* comes from a script in `bench/` (here `bench/dop/`), run on the
+A number marked *measured* comes from a script in `bench/` (here `bench/dop/`), run on the
 build server named in [PERFORMANCE.md](../../PERFORMANCE.md#devops-operator-embedded-store); *estimate* is a guess.
 
 ## 1. What dop stores and how it asks (measured on a live install, read-only, 2026-12-20)
@@ -38,14 +33,8 @@ the writes that must not be lost (audit, spend) are a few a minute.
   its N-API binding. dop loads it like any Node addon; there is no server, no port, no protocol, no container.
   Every call is synchronous: the data is in memory in the same process, so a call takes microseconds and a promise
   would cost more than the work.
-* **Dropped for dop:** the Elixir server and its PostgreSQL, MySQL, MongoDB, SQL Server, Redis and 9P frontends, the
-  HTTP gateway, the cluster. dop speaks none of them. ADR 0003's server mode (`kurwad`) and its conformance suite are
-  not built.
-* **Nothing is deleted.** The Elixir code stays in `main` and in tag `v0.18.0`; the README marks it "not maintained
-  for dop". Removing it is a later, separate decision.
-* **The pull requests:** #3 (idle CPU of the Elixir node 7× lower) is merged: it is finished, tested on both engines,
-  and helps anyone who runs the server. #1 (ADR 0002) and #2 (ADR 0003) are folded into this change as superseded
-  records, so their measurements (§9.1 of ADR 0002: the BEAM baseline of 120–145 MB) stay next to the decision they led to.
+* **No wire protocols.** No server, no PostgreSQL, MySQL, MongoDB, SQL Server, Redis or 9P frontend, no HTTP gateway:
+  dop speaks none of them. A replicated mode for Kubernetes is [ADR 0016](0016-distributed-mode.md).
 
 ### 2.2 Primitives, from the questions in §1
 
@@ -135,7 +124,7 @@ needs 2 MB and 8 ms.
   instead of tokenizing again (that alone took ×10 from 1.0 s to 54 ms) and folds a long log into a snapshot on close.
   dop opens its state once per process start, so 10–60 ms is paid once a deployment; it is not on a request path.
 * **Memory at scale.** Everything the store searches is in RAM; SQLite pages it in. At ×1 the cost is 3 MB, at ×10
-  16 MB (the ADR 0003 target of 15 MB is met at today's size, missed by 1.4 MB at ×10), at ×100 156 MB. Most of it is
+  16 MB (the target of 15 MB is met at today's size, missed by 1.4 MB at ×10), at ×100 156 MB. Most of it is
   the text index of the **document chunks**. So:
   - chunks are indexed **without a copy of their text** (`indexOnly`): SQLite keeps the chunk and a hit is read from it
     by id (measured in the search rows above);
@@ -297,7 +286,7 @@ Not built in this phase; written down so the read switch does not paint it into 
 * **What exists in SQLite today:** step claims with a lease and a fencing token (`once_step`), credential leases with
   revocation (`leases`), watches with a next-look time (`watches`), and a token bucket per caller (`quota`). Only
   `serve` writes them in Kubernetes; on a laptop a CLI command may open the file next to it.
-* **Primitives (ADR 0003 §4.1–4.3, narrowed):** `leaseAcquire(key, owner, ttlMs) → {fence} | held`, `leaseRenew(key,
+* **Primitives:** `leaseAcquire(key, owner, ttlMs) → {fence} | held`, `leaseRenew(key,
   owner, fence, ttlMs)`, `leaseRelease(key, owner, fence)` — fencing tokens from one counter per key, durable before
   the call returns, so a claim survives a crash exactly like a counter; an **effect ledger** (`effectOnce(key)`), a
   durable set with expiry for "posted once" and "seen" dedup; a **change feed** (`watch(prefix)`: an in-process

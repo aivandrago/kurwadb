@@ -9,7 +9,7 @@
   catalogue of built-in atomic operations instead, composed by the application inside one transaction.
 * **Relates to:** ADR 0004 (embedded core, §5.5 step D), ADR 0013 (change feeds), ADR 0015 (secret guard),
   ADR 0016 (cluster mode: commands, apply, mTLS), ADR 0017 (phase 3: approvals, claims, tokens in the store; §3.2 the
-  audit-log store for other applications), ADR 0018 (the SQL layer and stored procedures already left `main`).
+  audit-log store for other applications).
 
 Numbers marked *measured* come from `bench/` or the live store as in the other ADRs; *target* is a pass/fail line;
 *estimate* is a guess.
@@ -512,7 +512,7 @@ Baselines are this repository's *measured* numbers (`bench/dop`, the build serve
 
 ## 12. Not doing
 
-* Stored procedures, triggers, user-defined functions, a SQL layer (gone with ADR 0018).
+* Stored procedures, triggers, user-defined functions, a SQL layer.
 * A PostgREST-like API for browsers or other untrusted clients.
 * Lookups of other records inside policies (first release; open question 7).
 * Column-level rules beyond sealed values: bodies are opaque; masking for display stays in the application and the

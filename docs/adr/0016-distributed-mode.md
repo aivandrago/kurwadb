@@ -4,7 +4,7 @@
   Kubernetes). Build **after** the phase-2 read flip of
   ADR 0004; the embedded store stays the default until this mode passes every gate in §9.
 * **Date:** 2026-12-22
-* **Relates to:** ADR 0001 (the Elixir leaderless cluster, kept as a record), ADR 0004 (the embedded core, §5.5 step D),
+* **Relates to:** ADR 0004 (the embedded core, §5.5 step D),
   ADR 0005 (read-only inspection), ADR 0009 (segments), ADR 0012 (model ids), ADR 0013 (change feeds).
 * **Access:** who may call what, and the atomic operations (claims, state steps, debits) commands carry — [ADR
   0019](0019-access-policies-and-atomic-operations.md): principals checked at the leader, write policies at apply.
@@ -35,7 +35,7 @@ audit hash, the same on-disk files per replica, zero idle work beyond heartbeats
 
 ## 2. Options
 
-| | (a) Raft-replicated log | (b) single writer + async log shipping | (c) leaderless (ADR 0001's design) |
+| | (a) Raft-replicated log | (b) single writer + async log shipping | (c) leaderless (Dynamo-style quorums) |
 |---|---|---|---|
 | writes | one leader; acknowledged after a majority has the entry durable | one primary; replicas apply shipped log later | any node; quorum w of n; last-writer-wins on `{lamport, node}` |
 | acknowledged write lost on a node loss | **never** (RPO 0 while a majority survives) | yes, the shipping lag (RPO > 0), unless shipping is synchronous — then it is Raft without elections | no for sets, but concurrent writes resolve by LWW, not by order |
@@ -43,9 +43,9 @@ audit hash, the same on-disk files per replica, zero idle work beyond heartbeats
 | one hash chain | yes: one log order = one chain | yes on the primary | **no**: no total order of appends |
 | failover | automatic election (seconds) | manual or an external lock (a Kubernetes Lease) — split-brain risk on a partition | none needed |
 | reads | linearizable via read index on the leader, or bounded-stale on followers | stale on replicas | quorum reads |
-| complexity | a consensus library + membership | small, but failover is the hard part and it is left out | known (the Elixir edition), but the primitives dop needs do not fit |
+| complexity | a consensus library + membership | small, but failover is the hard part and it is left out | well known, but the primitives dop needs do not fit |
 
-**Decision: (a)**, Raft. (c) was the right design for a key-only set (ADR 0001) and is the wrong one for budgets,
+**Decision: (a)**, Raft. (c) suits a key-only set and is the wrong one for budgets,
 chains, claims and leases — they need a total order. (b) is either lossy or reinvents (a) without elections.
 
 ### 2.1 Library

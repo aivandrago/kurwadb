@@ -1,30 +1,9 @@
-/_build/
-/cover/
-/deps/
-/doc/
-/.fetch
-erl_crash.dump
-*.ez
-*.beam
-/config/*.secret.exs
-.elixir_ls/
-.elixir-tools/
-
-# rust build artefacts
-/native/*/target/
-
-# runtime data (WAL + snapshots)
+# runtime data
 /data/
 /tmp/
-
-# deployment secrets
-/deploy/.env
 __pycache__/
 
-# Rust workspace (core/, bindings/node)
+# Rust workspace (core/, bindings/node, cli/)
 /target/
 /bindings/node/*.node
 /bindings/node/node_modules/
-
-# NIF built by mix (rustler)
-/priv/native/

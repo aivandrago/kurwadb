@@ -142,7 +142,7 @@ so this works without a new storage model; what it would still need:
   Reads by actor, by entity or by time range are composite-index reads (`(actor, at)`, `(entity, at)`) on that
   collection; the chain gives the row and its proof.
 * **Server-mode API.** Today chains and transactions are reached from the embedded API (Rust, Node). A server
-  process needs them over the network frontends (HTTP and RESP) or a small client: append a row (with its index
+  process needs them over a network API (the client port of ADR 0016) or a small client: append a row (with its index
   record) as one call, read a chain by `seq` and by time, verify a range, list by index; with authentication per
   tenant and one writer per chain (the chain is a total order).
 * **Retention.** Index records can expire (TTL, §3.1). A chain today is never trimmed: retention for a chain needs a

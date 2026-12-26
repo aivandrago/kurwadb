@@ -1,13 +1,12 @@
 # Architecture
 
-KurwaDB has two editions. The **embedded edition** (maintained) is a Rust library that runs inside an AI agent's own
-process and keeps its memory. The **Elixir edition** (tag `v0.18.0`) is a leaderless, key-only distributed set with
-wire-protocol frontends; its design is in [ARCHITECTURE.md](../ARCHITECTURE.md) and
-[ADR 0001](adr/0001-key-only-distributed-set.md).
+KurwaDB is a Rust library that runs inside an AI agent's own process and keeps its memory: records, text and vector
+search, a cache, budgets and an audit log, durable in one directory. A replicated mode for Kubernetes is designed in
+[ADR 0016](adr/0016-distributed-mode.md).
 
 ![KurwaDB architecture](img/architecture.svg)
 
-## Embedded edition: components
+## Components
 
 ```mermaid
 flowchart LR
@@ -17,7 +16,7 @@ flowchart LR
     subgraph core["kurwa-core (core/)"]
       rec["records<br/>collections + secondary indexes"]
       fts["full-text index<br/>BM25 / FTS5-compatible terms"]
-      vec["vector index<br/>int8, flat exact scan"]
+      vec["vector index<br/>int8; binary pre-filter from 5 000"]
       emb["static embedder<br/>model2vec, memory-mapped"]
       cache["TTL cache"]
       ctr["counters<br/>fail-closed budgets"]
@@ -39,8 +38,10 @@ flowchart LR
 
 * **Records** live in collections: an id, a JSON body, indexed fields (service, task, kind, time …), optional text and
   an optional vector. All state is in memory, so reads do no I/O.
-* **Search** runs BM25 over the text index and an exact cosine scan over int8 vectors; when both are asked, the two
-  rankings are fused by reciprocal rank (k = 60). Filters use the secondary indexes.
+* **Search** runs BM25 over the text index and a cosine scan over int8 vectors; from 5 000 vectors a binary-code
+  pre-filter picks the candidates the int8 scan rescores ([ADR 0020](adr/0020-vector-index.md)). When both are asked,
+  the two rankings are fused by reciprocal rank (k = 60; from 5 000 records, each side's top N only). Filters use the
+  secondary indexes first.
 * **Embeddings** come from a static model2vec model loaded from a directory (for example `potion-base-8M`): no
   embedding service and no network, microseconds per text.
 * **Counters** are budgets: several counters change in one atomic, durable write, and an add over a limit is refused.
@@ -86,19 +87,6 @@ flowchart TD
 
 `Store::open_read_only` (used by the `kurwa` CLI, [ADR 0005](adr/0005-read-only-inspection.md)) reads the same files
 without the lock and without writing anything, so a running agent's store can be inspected live.
-
-## Elixir edition in one picture
-
-```mermaid
-flowchart LR
-  clients["redis-cli, 9P, HTTP,<br/>JS/Go clients"] --> fe["frontends<br/>RESP, 9P, HTTP"]
-  fe --> coord["coordinator<br/>Lamport stamp, quorum r/w"]
-  coord --> ring["consistent-hash ring<br/>n = 3"]
-  ring --> r1["replica"] & r2["replica"] & r3["replica"]
-  r1 --> eng["engine: ETS (memory) or LSM (disk, Rust Bloom NIF)"]
-  coord -. "unreachable replica" .-> hint["hinted handoff"]
-  r1 <-. anti-entropy .-> r2
-```
 
 ## Where to read more
 
