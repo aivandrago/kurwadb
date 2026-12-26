@@ -3,1310 +3,355 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>kurwadb</title>
-<meta name="description" content="A distributed set. Keys and nothing else — no values, no scans, no leader.">
-<meta property="og:title" content="kurwadb — a key is its own payload">
+<title>kurwadb · an embedded memory engine for AI agents</title>
+<meta name="description" content="KurwaDB is an embedded memory engine for AI agents, in Rust, inside the agent's own process: records, BM25 full text, int8 vectors, hybrid search, TTL cache, fail-closed budgets, hash-chained audit. Measured against LanceDB, Chroma, sqlite-vec and Qdrant.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<meta property="og:description" content="A distributed set on the BEAM. Keys and nothing else.">
+<meta name="theme-color" content="#fff8ea" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#2a2018" media="(prefers-color-scheme: dark)">
+<meta property="og:title" content="kurwadb · an embedded memory engine for AI agents">
+<meta property="og:description" content="Agent memory in the agent's own process: search, budgets, audit. Measured against LanceDB, Chroma, sqlite-vec and Qdrant.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://kurwadb.dev/">
 <link rel="canonical" href="https://kurwadb.dev/">
 <meta name="google-site-verification" content="0ua9guO6z_gygyVQBFMmRd4_kTe2_kyh-3cNCYTPu3E" />
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
-<style>
-  :root {
-    --ground: #fff8ea;
-    --surface: #ffffff;
-    --sunken: #fff1d6;
-    --ink: #2b2118;
-    --muted: #6f6154;
-    --faint: #9c8b7a;
-    --outline: #2b2118;
-    --rule: #ead9bd;
-    --accent: #e2761b;
-    --accent-soft: #ffe8c4;
-    --teal: #16a5c4;
-    --teal-soft: #d2f1f8;
-    --leaf: #57a536;
-    --leaf-soft: #e2f3d7;
-    --sun: #f4bc36;
-    --sun-soft: #fff0c4;
-    --berry: #e2574c;
-    --berry-soft: #ffe0dc;
-    --plum: #8a5fb0;
-    --ok: #3f9a2f;
-    --ok-soft: #e2f3d7;
-    --down: #d8443a;
-    --down-soft: #ffe0dc;
-    --shadow: #2b2118;
-    --fur: #c9752a;
-    --fur-light: #f2c692;
-    --plate: #fcfcfb;
-    color-scheme: light;
-  }
-
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) {
-      --ground: #2a2018; --surface: #362a1f; --sunken: #413223; --ink: #fdf3e3;
-      --muted: #c3b09a; --faint: #91806e; --outline: #140e08; --rule: #4d3d2c;
-      --accent: #f59a3c; --accent-soft: #46321b; --teal: #4cc8e0; --teal-soft: #16333a;
-      --leaf: #7ec95f; --leaf-soft: #1f3317; --sun: #f7cc5c; --sun-soft: #3d2f12;
-      --berry: #f2776b; --berry-soft: #3d1f1b; --plum: #b48ad6;
-      --ok: #7ec95f; --ok-soft: #1f3317; --down: #f2776b; --down-soft: #3d1f1b;
-      --shadow: #140e08; --fur: #d98b3f; --fur-light: #f3cb9b; --plate: #fcfcfb;
-      color-scheme: dark;
-    }
-  }
-
-  :root[data-theme="dark"] {
-    --ground: #2a2018; --surface: #362a1f; --sunken: #413223; --ink: #fdf3e3;
-    --muted: #c3b09a; --faint: #91806e; --outline: #140e08; --rule: #4d3d2c;
-    --accent: #f59a3c; --accent-soft: #46321b; --teal: #4cc8e0; --teal-soft: #16333a;
-    --leaf: #7ec95f; --leaf-soft: #1f3317; --sun: #f7cc5c; --sun-soft: #3d2f12;
-    --berry: #f2776b; --berry-soft: #3d1f1b; --plum: #b48ad6;
-    --ok: #7ec95f; --ok-soft: #1f3317; --down: #f2776b; --down-soft: #3d1f1b;
-    --shadow: #140e08; --fur: #d98b3f; --fur-light: #f3cb9b; --plate: #fcfcfb;
-    color-scheme: dark;
-  }
-
-  * { box-sizing: border-box; }
-  html { -webkit-text-size-adjust: 100%; }
-
-  body {
-    margin: 0; background: var(--ground); color: var(--ink);
-    font-family: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-    font-size: 17px; line-height: 1.62; -webkit-font-smoothing: antialiased;
-  }
-
-  .wrap { max-width: 1060px; margin: 0 auto; padding-inline: clamp(20px, 5vw, 56px); }
-
-  a { color: var(--accent); font-weight: 500; text-decoration-thickness: 2px; text-underline-offset: 3px; }
-  :focus-visible { outline: 3px solid var(--teal); outline-offset: 3px; border-radius: 6px; }
-
-  code, pre, .mono { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
-
-  .eyebrow {
-    font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.72rem;
-    letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted);
-  }
-  .polish {
-    font-family: "IBM Plex Mono", monospace; font-size: 0.7rem; font-weight: 500;
-    letter-spacing: 0.1em; text-transform: uppercase; color: var(--surface);
-    background: var(--accent); border: 2px solid var(--outline); border-radius: 999px;
-    padding: 2px 10px; box-shadow: 2px 2px 0 var(--shadow);
-  }
-
-  /* cartoon card: thick outline, hard sticker shadow */
-  .card, .ring-card, .dam-card, .sim, .rec, .pledge, .plate {
-    background: var(--surface); border: 2.5px solid var(--outline);
-    border-radius: 16px; box-shadow: 5px 5px 0 var(--shadow);
-  }
-
-  /* ------------------------------------------------------------------ hero */
-  header.hero { padding-block: clamp(40px, 8vw, 76px) clamp(30px, 5vw, 54px); }
-  .wordmark { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: clamp(24px, 4vw, 42px); }
-  .wordmark b { font-family: "IBM Plex Mono", monospace; font-size: 1.15rem; font-weight: 600; }
-
-  .hero-grid { display: grid; gap: clamp(28px, 5vw, 52px); align-items: center; }
-  @media (min-width: 900px) { .hero-grid { grid-template-columns: minmax(0, 1fr) 340px; } }
-
-  h1 {
-    margin: 0; font-size: clamp(2.5rem, 7vw, 4.3rem); font-weight: 700;
-    letter-spacing: -0.035em; line-height: 1.02; text-wrap: balance;
-  }
-  h1 em { font-style: normal; color: var(--accent); }
-
-  .lead {
-    margin: clamp(16px, 3vw, 24px) 0 0; max-width: 46ch;
-    font-size: clamp(1.05rem, 2vw, 1.22rem); color: var(--muted); text-wrap: pretty;
-  }
-
-  .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: clamp(22px, 4vw, 32px); }
-  .btn {
-    display: inline-block; padding: 11px 20px; font-size: 0.94rem; font-weight: 600;
-    text-decoration: none; color: var(--ink); background: var(--surface);
-    border: 2.5px solid var(--outline); border-radius: 12px; box-shadow: 4px 4px 0 var(--shadow);
-    transition: transform 0.1s ease, box-shadow 0.1s ease;
-  }
-  .btn:hover { transform: translate(-1px, -1px); box-shadow: 6px 6px 0 var(--shadow); }
-  .btn:active { transform: translate(3px, 3px); box-shadow: 1px 1px 0 var(--shadow); }
-  .btn.primary { background: var(--sun); }
-
-  /* ------------------------------------------------------------------ ring */
-  .ring-card { padding: 14px 14px 10px; }
-  .ring-card svg { display: block; width: 100%; height: auto; }
-  .ring-card figcaption { margin-top: 6px; font-size: 0.78rem; color: var(--muted); text-align: center; }
-
-  .ring-track { fill: none; stroke: var(--outline); stroke-width: 2.5; stroke-dasharray: 2 7; stroke-linecap: round; opacity: 0.55; }
-  .ring-node circle { stroke: var(--outline); stroke-width: 2.5; }
-  .ring-node.n-a circle { fill: var(--teal); }
-  .ring-node.n-b circle { fill: var(--leaf); }
-  .ring-node.n-c circle { fill: var(--sun); }
-  .ring-node text { fill: var(--outline); font-size: 12px; font-weight: 700; text-anchor: middle; }
-  .ring-vnode { fill: var(--accent); }
-  .key-dot { fill: var(--berry); stroke: var(--outline); stroke-width: 1.5; }
-  .key-link { stroke: var(--accent); stroke-width: 2.5; fill: none; stroke-linecap: round; opacity: 0.85; }
-  .key-halo { fill: none; stroke: var(--berry); stroke-width: 2.5; opacity: 0.6; }
-
-  @keyframes key-in { from { opacity: 0; transform: scale(0.2); } to { opacity: 1; transform: scale(1); } }
-  @keyframes key-out { to { opacity: 0; } }
-  @keyframes halo { from { r: 5; opacity: 0.6; } to { r: 22; opacity: 0; } }
-  @keyframes draw { from { stroke-dashoffset: var(--len); } to { stroke-dashoffset: 0; } }
-  .key-group { animation: key-in 0.3s ease both, key-out 0.5s ease 2.2s both; }
-  .key-group .key-halo { animation: halo 1.1s ease-out both; }
-  .key-group .key-link { stroke-dasharray: var(--len); animation: draw 0.45s ease-out 0.12s both; }
-
-  /* ------------------------------------------------------------------ bobr */
-  .bobr .fur, .bobr .muzzle, .bobr .nose, .bobr .teeth, .bobr .fur-in {
-    stroke: var(--outline); stroke-width: 3; stroke-linejoin: round;
-  }
-  .bobr .fur { fill: var(--fur); }
-  .bobr .fur-in { fill: var(--fur-light); }
-  .bobr .muzzle { fill: var(--fur-light); }
-  .bobr .eye, .bobr .nose { fill: var(--outline); }
-  .bobr .glint { fill: #fff; }
-  .bobr .cheek { fill: var(--berry); opacity: 0.45; }
-  .bobr .teeth { fill: #fffdf5; }
-  .bobr .split { stroke: var(--outline); stroke-width: 2; }
-  .bobr-mark { width: 34px; height: 34px; display: block; flex: none; }
-  .bobr-disc { fill: var(--sun-soft); stroke: var(--outline); stroke-width: 2.5; }
-
-  @keyframes slap {
-    0%, 86%, 100% { transform: rotate(0deg); }
-    90% { transform: rotate(-8deg); }
-    95% { transform: rotate(6deg); }
-  }
-  #ring .bobr { transform-origin: 160px 160px; animation: slap 9s ease-in-out infinite; }
-
-  /* ------------------------------------------------------------------- dam */
-  .dam-card { padding: 14px 14px 8px; margin-bottom: 22px; }
-  .dam-card svg { display: block; width: 100%; height: auto; }
-  .dam-stats {
-    display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 6px 4px 4px;
-    font-family: "IBM Plex Mono", monospace; font-size: 0.76rem; color: var(--muted);
-  }
-  .dam-stats b { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
-  .dam-stats .blocked b { color: var(--berry); }
-
-  .river { fill: var(--teal); opacity: 0.18; }
-  .log { fill: var(--fur); stroke: var(--outline); stroke-width: 2.5; }
-  .log.alt { fill: var(--accent); }
-  .log-end { fill: var(--fur-light); stroke: var(--outline); stroke-width: 2; }
-  .chip-body { fill: var(--surface); stroke: var(--outline); stroke-width: 2; }
-  .chip-body.fresh { fill: var(--leaf-soft); }
-  .chip-body.dupe { fill: var(--berry-soft); }
-  .chip-text { font-family: "IBM Plex Mono", monospace; font-size: 9px; fill: var(--ink); }
-  .chip-mark { font-family: "IBM Plex Mono", monospace; font-size: 12px; font-weight: 700; }
-  .chip-mark.dupe { fill: var(--berry); }
-  .chip-mark.fresh { fill: var(--ok); }
-
-  @keyframes flow-pass { from { transform: translateX(0); } to { transform: translateX(520px); } }
-  @keyframes flow-block {
-    0% { transform: translateX(0); opacity: 1; }
-    58% { transform: translateX(210px); opacity: 1; }
-    72% { transform: translateX(196px); opacity: 1; }
-    100% { transform: translateX(196px); opacity: 0; }
-  }
-  .flow-pass { animation: flow-pass 4.2s linear both; }
-  .flow-block { animation: flow-block 4.2s ease-out both; }
-
-  /* -------------------------------------------------------------- sections */
-  .row {
-    display: grid; grid-template-columns: 1fr; gap: 10px 40px;
-    padding-block: clamp(34px, 5vw, 54px); border-top: 2.5px solid var(--outline);
-  }
-  @media (min-width: 860px) {
-    .row { grid-template-columns: 158px minmax(0, 1fr); gap: 0 48px; }
-    .rail { padding-top: 6px; }
-  }
-  .rail .eyebrow { color: var(--ink); font-weight: 500; }
-  .rail .eyebrow::before {
-    content: ""; display: inline-block; width: 11px; height: 11px; border-radius: 50%;
-    background: var(--dot, var(--accent)); border: 2px solid var(--outline);
-    margin-right: 8px; vertical-align: 0;
-  }
-  .row:nth-of-type(6n + 1) { --dot: var(--teal); }
-  .row:nth-of-type(6n + 2) { --dot: var(--leaf); }
-  .row:nth-of-type(6n + 3) { --dot: var(--sun); }
-  .row:nth-of-type(6n + 4) { --dot: var(--berry); }
-  .row:nth-of-type(6n + 5) { --dot: var(--plum); }
-  .row:nth-of-type(6n + 6) { --dot: var(--accent); }
-
-  .col { min-width: 0; }
-  .col > :first-child { margin-top: 0; }
-  .col > :last-child { margin-bottom: 0; }
-
-  h2 {
-    margin: 0 0 18px; font-size: clamp(1.35rem, 2.6vw, 1.7rem);
-    font-weight: 700; letter-spacing: -0.02em; text-wrap: balance;
-  }
-  p { max-width: 66ch; text-wrap: pretty; }
-  h3 { margin: 34px 0 10px; font-size: 1.12rem; font-weight: 700; letter-spacing: -0.01em; }
-
-  /* --------------------------------------------------------------- record */
-  .records { display: grid; gap: 16px; max-width: 64ch; }
-  @media (min-width: 620px) { .records { grid-template-columns: 1fr 1fr; } }
-  .rec { padding: 16px 18px; }
-  .rec.ours { background: var(--accent-soft); }
-  .rec .eyebrow { display: block; margin-bottom: 8px; }
-  .rec code { font-size: 0.8rem; display: block; line-height: 1.75; }
-  .rec .gone { color: var(--faint); text-decoration: line-through; text-decoration-color: var(--berry); text-decoration-thickness: 2px; }
-  .rec p { margin: 10px 0 0; font-size: 0.88rem; color: var(--muted); }
-
-  /* ------------------------------------------------------------ simulator */
-  .sim { overflow: hidden; }
-  .sim-head {
-    display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; justify-content: space-between;
-    padding: 12px 16px; border-bottom: 2.5px solid var(--outline); background: var(--sunken);
-  }
-  .sim-controls { display: flex; gap: 8px; flex-wrap: wrap; }
-  .sim-btn {
-    font: inherit; font-size: 0.82rem; font-weight: 600; padding: 6px 13px; cursor: pointer;
-    background: var(--surface); color: var(--ink);
-    border: 2px solid var(--outline); border-radius: 10px; box-shadow: 3px 3px 0 var(--shadow);
-    transition: transform 0.1s ease, box-shadow 0.1s ease;
-  }
-  .sim-btn:hover { transform: translate(-1px, -1px); box-shadow: 4px 4px 0 var(--shadow); }
-  .sim-btn:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--shadow); }
-
-  .sim-nodes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; }
-  .node-btn {
-    font: inherit; text-align: left; cursor: pointer; padding: 14px 16px 16px;
-    background: var(--surface); color: var(--ink); border: 0;
-    border-top: 7px solid var(--leaf); border-right: 2.5px solid var(--outline);
-    transition: background 0.2s ease;
-  }
-  .sim-nodes .node-btn:last-child { border-right: 0; }
-  .node-btn:hover { background: var(--sunken); }
-  .node-btn[data-up="false"] { border-top-color: var(--berry); background: var(--berry-soft); }
-  .node-name { font-family: "IBM Plex Mono", monospace; font-size: 0.88rem; font-weight: 600; }
-  .node-state { font-size: 0.7rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ok); font-weight: 600; }
-  .node-btn[data-up="false"] .node-state { color: var(--down); }
-  .stat { display: flex; justify-content: space-between; gap: 8px; font-size: 0.8rem; margin-top: 8px; }
-  .stat span:first-child { color: var(--muted); }
-  .stat span:last-child { font-family: "IBM Plex Mono", monospace; font-variant-numeric: tabular-nums; font-weight: 600; }
-  .stat.hinted span:last-child { color: var(--accent); }
-
-  .bar { height: 9px; background: var(--sunken); border: 2px solid var(--outline); border-radius: 999px; overflow: hidden; margin-top: 10px; }
-  .bar > i { display: block; height: 100%; background: var(--leaf); transition: width 0.35s ease; }
-  .node-btn[data-up="false"] .bar > i { background: var(--berry); }
-
-  .sim-foot { padding: 12px 16px; border-top: 2.5px solid var(--outline); font-size: 0.86rem; background: var(--sunken); }
-  .verdict { font-family: "IBM Plex Mono", monospace; font-size: 0.84rem; font-weight: 500; }
-  .verdict.ok { color: var(--ok); }
-  .verdict.warn { color: var(--accent); }
-  .verdict.bad { color: var(--down); }
-  .sim-note { margin: 10px 0 0; font-size: 0.78rem; color: var(--muted); max-width: none; }
-
-  /* ---------------------------------------------------------------- lists */
-  .chain { list-style: none; margin: 0; padding: 0; max-width: 62ch; }
-  .chain li { position: relative; padding: 13px 0 13px 42px; border-bottom: 2px dashed var(--rule); }
-  .chain li:last-child { border-bottom: 0; padding-bottom: 0; }
-  .chain li::before {
-    content: "↓"; position: absolute; left: 8px; top: 12px; width: 22px; height: 22px;
-    line-height: 19px; text-align: center; font-weight: 700;
-    color: var(--outline); background: var(--sun); border: 2px solid var(--outline); border-radius: 50%;
-    font-family: "IBM Plex Mono", monospace; font-size: 12px;
-  }
-  .chain li:first-child::before { content: "1"; background: var(--teal-soft); }
-
-  .specs { display: grid; gap: 0; }
-  .spec { display: grid; gap: 2px 26px; padding: 15px 0; border-bottom: 2px dashed var(--rule); }
-  .spec:last-child { border-bottom: 0; }
-  @media (min-width: 680px) { .spec { grid-template-columns: 200px minmax(0, 1fr); align-items: baseline; } }
-  .spec dt { font-family: "IBM Plex Mono", monospace; font-size: 0.74rem; letter-spacing: 0.08em; text-transform: uppercase; font-weight: 500; }
-  .spec:nth-child(6n + 1) dt { color: var(--teal); }
-  .spec:nth-child(6n + 2) dt { color: var(--leaf); }
-  .spec:nth-child(6n + 3) dt { color: var(--accent); }
-  .spec:nth-child(6n + 4) dt { color: var(--berry); }
-  .spec:nth-child(6n + 5) dt { color: var(--plum); }
-  .spec:nth-child(6n + 6) dt { color: var(--teal); }
-  .spec dd { margin: 0; }
-
-  .limits { list-style: none; margin: 0; padding: 0; max-width: 64ch; }
-  .limits li { padding: 12px 0 12px 30px; border-bottom: 2px dashed var(--rule); position: relative; }
-  .limits li::before { content: "✕"; position: absolute; left: 4px; top: 12px; color: var(--berry); font-weight: 700; }
-  .limits li:last-child { border-bottom: 0; }
-
-  /* --------------------------------------------------------------- tables */
-  .scroll { overflow-x: auto; }
-  table { border-collapse: collapse; width: 100%; font-size: 0.95rem; }
-  th, td { text-align: left; padding: 11px 16px 11px 0; border-bottom: 2px dashed var(--rule); }
-  th { font-weight: 600; color: var(--muted); font-size: 0.76rem; letter-spacing: 0.08em; text-transform: uppercase; }
-  td.num { font-family: "IBM Plex Mono", monospace; font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; color: var(--accent); }
-  tbody tr:last-child td { border-bottom: 0; }
-
-  pre {
-    margin: 0; padding: 18px 20px; background: var(--sunken);
-    border: 2.5px solid var(--outline); border-radius: 14px;
-    overflow-x: auto; font-size: 0.875rem; line-height: 1.7;
-  }
-  pre .c { color: var(--muted); }
-  pre .k { color: var(--teal); font-weight: 500; }
-
-  .pledge { padding: 16px 18px; margin: 0 0 24px; max-width: 64ch; background: var(--sun-soft); }
-  .pledge p { margin: 0; }
-  .pledge p + p { margin-top: 8px; font-size: 0.9rem; color: var(--muted); }
-
-  figure { margin: 0 0 26px; }
-  figure:last-of-type { margin-bottom: 0; }
-  .plate { padding: 10px; overflow-x: auto; background: var(--plate); }
-  .plate img { display: block; width: 100%; min-width: 620px; max-width: 100%; height: auto; }
-  figcaption { margin-top: 9px; font-size: 0.86rem; color: var(--muted); }
-
-  footer {
-    border-top: 2.5px solid var(--outline); padding-block: 30px 56px;
-    display: flex; flex-wrap: wrap; gap: 10px 24px; align-items: center;
-    font-size: 0.9rem; color: var(--muted);
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after {
-      animation-duration: 0.001ms !important; animation-iteration-count: 1 !important;
-      transition-duration: 0.001ms !important;
-    }
-  }
-
-  /* ------------------------------------------------------------ motion */
-  /* Sections rise in as they scroll into view; script adds .reveal, so
-     without it (or with reduced motion) everything is simply there. */
-  .reveal { opacity: 0; transform: translateY(22px); transition: opacity .7s ease, transform .7s cubic-bezier(.2,.7,.2,1); }
-  .reveal.in { opacity: 1; transform: none; }
-
-  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); gap: 14px; margin: 22px 0 8px; }
-  .stat-card { background: var(--surface); border: 2.5px solid var(--outline); border-radius: 14px; box-shadow: 4px 4px 0 var(--shadow); padding: 14px 14px 12px; }
-  .stat-card b { display: block; white-space: nowrap; font-family: "IBM Plex Mono", monospace; font-size: clamp(1.05rem, 1.9vw, 1.3rem); font-weight: 600; color: var(--accent); font-variant-numeric: tabular-nums; line-height: 1.15; }
-  .stat-card span { font-size: 0.8rem; color: var(--muted); }
-
-  .bars { margin: 14px 0 6px; }
-  .bars .bar-row { display: grid; grid-template-columns: 96px minmax(0, 1fr) 118px; gap: 10px; align-items: center; padding: 5px 0; }
-  .bars .ver { font-family: "IBM Plex Mono", monospace; font-size: 0.82rem; color: var(--muted); }
-  .bars .track { height: 18px; background: var(--sunken); border: 2px solid var(--outline); border-radius: 999px; overflow: hidden; }
-  .bars .track i { display: block; height: 100%; width: 0; background: var(--teal); border-right: 2px solid var(--outline); border-radius: 999px; transition: width 1.3s cubic-bezier(.2,.8,.2,1); }
-  .bars .bar-row.hot .track i { background: var(--accent); }
-  .bars.in .track i { width: var(--w); }
-  .bars .val { font-family: "IBM Plex Mono", monospace; font-size: 0.82rem; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
-  .bars-note { font-size: 0.82rem; color: var(--muted); margin: 4px 0 18px; }
-  @media (max-width: 560px) { .bars .bar-row { grid-template-columns: 70px minmax(0, 1fr) 92px; } }
-
-  .fanout { padding: 14px 14px 10px; background: var(--surface); border: 2.5px solid var(--outline); border-radius: 16px; box-shadow: 5px 5px 0 var(--shadow); margin: 14px 0 10px; }
-  .fanout svg { display: block; width: 100%; height: auto; }
-  .fanout-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; padding: 6px 4px 2px; }
-  .seg { display: inline-flex; border: 2.5px solid var(--outline); border-radius: 12px; overflow: hidden; box-shadow: 3px 3px 0 var(--shadow); }
-  .seg button { font: 600 0.86rem "IBM Plex Sans", sans-serif; padding: 7px 14px; border: 0; background: var(--surface); color: var(--ink); cursor: pointer; }
-  .seg button + button { border-left: 2.5px solid var(--outline); }
-  .seg button[aria-pressed="true"] { background: var(--sun); }
-  .fanout-read { font-family: "IBM Plex Mono", monospace; font-size: 0.8rem; color: var(--muted); }
-  .fanout-read b { color: var(--ink); font-variant-numeric: tabular-nums; }
-  .fo-node rect { stroke: var(--outline); stroke-width: 2.5; }
-  .fo-node text { font: 600 12px "IBM Plex Sans", sans-serif; fill: var(--ink); text-anchor: middle; }
-  .fo-node .sub { font: 400 10px "IBM Plex Mono", monospace; fill: var(--muted); }
-  .fo-link { stroke: var(--outline); stroke-width: 2; stroke-dasharray: 3 6; opacity: .45; fill: none; }
-  .fo-link.idle { opacity: .15; }
-  .fo-msg { stroke: var(--outline); stroke-width: 1.5; }
-  .fo-msg.ask { fill: var(--teal); }
-  .fo-msg.reply { fill: var(--leaf); }
-  .fo-msg.client { fill: var(--accent); }
-</style>
+<link rel="stylesheet" href="assets/site.css">
 </head>
 <body>
-<!-- site-nav:start -->
+<a class="skip" href="#main">Skip to content</a>
 <nav class="knav" aria-label="Site">
   <div class="knav-in">
-    <a class="knav-brand" href="index.html"><img src="favicon.svg" alt="">kurwadb</a>
+    <a class="knav-brand" href="index.html" aria-current="page"><img src="favicon.svg" alt="" width="26" height="26">kurwadb</a>
     <div class="knav-links">
-      <a href="index.html" aria-current="page">Home</a>
-      <a href="article.html">Article</a>
+      <a href="index.html#benchmarks">Benchmarks</a>
+      <a href="index.html#features">Features</a>
+      <a href="index.html#production">In production</a>
       <a href="dashboard.html">Dashboard</a>
-      <a href="https://github.com/aivandrago/kurwadb/blob/main/PERFORMANCE.md">Performance</a>
+      <a href="index.html#start">Start</a>
     </div>
     <a class="knav-gh" href="https://github.com/aivandrago/kurwadb" aria-label="Source on GitHub" title="Source on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg></a>
     <details class="knav-menu">
       <summary aria-label="Menu"><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></summary>
       <div class="knav-drop">
-          <a href="index.html" aria-current="page">Home</a>
-          <a href="article.html">Article</a>
-          <a href="dashboard.html">Dashboard</a>
-          <a href="https://github.com/aivandrago/kurwadb/blob/main/PERFORMANCE.md">Performance</a>
-          <a href="https://github.com/aivandrago/kurwadb">GitHub</a>
+        <a href="index.html#benchmarks">Benchmarks</a>
+        <a href="index.html#features">Features</a>
+        <a href="index.html#production">In production</a>
+        <a href="dashboard.html">Dashboard</a>
+        <a href="index.html#start">Start</a>
+        <a href="https://github.com/aivandrago/kurwadb">GitHub</a>
       </div>
     </details>
-    <a class="knav-demo" href="dashboard.html"><span class="live"></span><span class="txt">Live demo</span></a>
+    <a class="knav-cta" href="https://github.com/aivandrago/kurwadb/blob/main/docs/BENCHMARKS-compare.md">Full report</a>
   </div>
 </nav>
-<style>
-  .knav { --kn-bg: rgba(255, 248, 234, 0.82); --kn-ink: #2b2118; --kn-muted: #6f6154; --kn-rule: #ead9bd;
-    --kn-accent: #e2761b; --kn-accent-soft: rgba(226, 118, 27, 0.12); --kn-panel: #fffaf0;
-    position: sticky; top: 0; z-index: 50; background: var(--kn-bg); border-bottom: 1px solid var(--kn-rule);
-    -webkit-backdrop-filter: saturate(160%) blur(14px); backdrop-filter: saturate(160%) blur(14px);
-    font: 500 14.5px/1.2 "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) .knav { --kn-bg: rgba(42, 32, 24, 0.85); --kn-ink: #fdf3e3; --kn-muted: #c3b09a;
-      --kn-rule: #4d3d2c; --kn-accent: #f59a3c; --kn-accent-soft: rgba(245, 154, 60, 0.14); --kn-panel: #362a1f; }
-  }
-  :root[data-theme="dark"] .knav { --kn-bg: rgba(42, 32, 24, 0.85); --kn-ink: #fdf3e3; --kn-muted: #c3b09a;
-    --kn-rule: #4d3d2c; --kn-accent: #f59a3c; --kn-accent-soft: rgba(245, 154, 60, 0.14); --kn-panel: #362a1f; }
-  .knav * { box-sizing: border-box; }
-  .knav-in { max-width: 1180px; margin: 0 auto; padding: 0 clamp(16px, 4vw, 40px); height: 58px;
-    display: flex; align-items: center; gap: 18px; }
-  .knav a { color: var(--kn-muted); text-decoration: none; font-weight: 500; }
-  .knav a:hover { color: var(--kn-ink); }
-  .knav-brand { display: flex; align-items: center; gap: 9px; color: var(--kn-ink) !important; font-weight: 700 !important;
-    font-size: 16px; letter-spacing: -0.01em; white-space: nowrap; }
-  .knav-brand img { width: 26px; height: 26px; border-radius: 7px; }
-  .knav-links { display: flex; gap: 20px; margin-left: auto; white-space: nowrap; }
-  .knav-links a[aria-current="page"], .knav-menu a[aria-current="page"] { color: var(--kn-accent); }
-  .knav-links a[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--kn-accent); padding-bottom: 3px; }
-  .knav-gh { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; flex: none;
-    border-radius: 9px; border: 1px solid var(--kn-rule); }
-  .knav-demo { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 13px; border-radius: 10px;
-    flex: none; white-space: nowrap; font-size: 13.5px; font-weight: 600 !important; color: var(--kn-accent) !important;
-    border: 1px solid var(--kn-accent); background: var(--kn-accent-soft); }
-  .knav-demo .live { width: 7px; height: 7px; border-radius: 50%; background: var(--kn-accent); box-shadow: 0 0 9px var(--kn-accent);
-    animation: knav-pulse 2.4s ease-in-out infinite; }
-  @keyframes knav-pulse { 50% { opacity: .35; } }
-  @media (prefers-reduced-motion: reduce) { .knav-demo .live { animation: none; } }
-  .knav-menu { display: none; position: relative; margin-left: auto; }
-  .knav-menu summary { list-style: none; cursor: pointer; width: 38px; height: 34px; border-radius: 9px;
-    border: 1px solid var(--kn-rule); display: flex; align-items: center; justify-content: center; color: var(--kn-ink); }
-  .knav-menu summary::-webkit-details-marker { display: none; }
-  .knav-menu[open] summary { border-color: var(--kn-accent); }
-  .knav-menu .knav-drop { position: absolute; right: 0; top: 44px; min-width: 200px; background: var(--kn-panel);
-    border: 1px solid var(--kn-rule); border-radius: 12px; padding: 8px; box-shadow: 0 12px 30px rgba(0, 0, 0, .18);
-    display: flex; flex-direction: column; }
-  .knav-menu .knav-drop a { padding: 10px 12px; border-radius: 8px; }
-  .knav-menu .knav-drop a:hover { background: var(--kn-accent-soft); }
-  @media (max-width: 760px) {
-    .knav-links, .knav-gh { display: none; }
-    .knav-menu { display: block; }
-    .knav-demo { margin-left: 0; }
-  }
-  @media (max-width: 380px) { .knav-demo span.txt { display: none; } }
-</style>
-<!-- site-nav:end -->
-<div class="wrap">
+
+<div class="wrap" id="main">
 
   <header class="hero">
     <div class="wordmark">
       <svg class="bobr-mark bobr" viewBox="0 0 120 120" aria-hidden="true">
-        <circle class="fur" cx="26" cy="43" r="9"></circle>
-        <circle class="fur-in" cx="26" cy="43" r="4"></circle>
-        <circle class="fur" cx="94" cy="43" r="9"></circle>
-        <circle class="fur-in" cx="94" cy="43" r="4"></circle>
-        <ellipse class="fur" cx="60" cy="65" rx="41" ry="37"></ellipse>
-        <ellipse class="muzzle" cx="60" cy="81" rx="29" ry="21"></ellipse>
-        <circle class="eye" cx="45" cy="56" r="5"></circle>
-        <circle class="eye" cx="75" cy="56" r="5"></circle>
-        <circle class="cheek" cx="30" cy="76" r="8"></circle>
-              <circle class="cheek" cx="90" cy="76" r="8"></circle>
-              <ellipse class="nose" cx="60" cy="69" rx="8.5" ry="6"></ellipse>
-        <rect class="teeth" x="49" y="76" width="22" height="26" rx="4"></rect>
-        <line class="split" x1="60" y1="77" x2="60" y2="101"></line>
+        <circle class="fur" cx="26" cy="43" r="9"></circle><circle class="fur-in" cx="26" cy="43" r="4"></circle>
+        <circle class="fur" cx="94" cy="43" r="9"></circle><circle class="fur-in" cx="94" cy="43" r="4"></circle>
+        <ellipse class="fur" cx="60" cy="65" rx="41" ry="37"></ellipse><ellipse class="muzzle" cx="60" cy="81" rx="29" ry="21"></ellipse>
+        <circle class="eye" cx="45" cy="56" r="5"></circle><circle class="eye" cx="75" cy="56" r="5"></circle>
+        <circle class="cheek" cx="30" cy="76" r="8"></circle><circle class="cheek" cx="90" cy="76" r="8"></circle>
+        <ellipse class="nose" cx="60" cy="69" rx="8.5" ry="6"></ellipse>
+        <rect class="teeth" x="49" y="76" width="22" height="26" rx="4"></rect><line class="split" x1="60" y1="77" x2="60" y2="101"></line>
       </svg>
       <b>kurwadb</b>
-      <span class="eyebrow">a distributed set · elixir / beam</span>
+      <span class="eyebrow">embedded memory engine · rust · apache-2.0</span>
       <span class="polish">bóbr, kurwa</span>
     </div>
 
     <div class="hero-grid">
       <div>
-        <h1>A key is its <em>own payload</em></h1>
+        <h1>Memory for AI agents, <em>inside the agent</em></h1>
         <p class="lead">
-          Keys and nothing else. No values, no scans, no queries, no leader —
-          one constraint, and everything downstream of it gets simpler.
+          One library in the agent's own process, with no server and no port. It holds what an agent knows,
+          what it has spent and what it did: typed records, full text and vector search, a TTL cache,
+          budgets that fail closed and an audit log that cannot be rewritten.
         </p>
         <div class="actions">
           <a class="btn primary" href="https://github.com/aivandrago/kurwadb">Repository</a>
-          <a class="btn" href="https://github.com/aivandrago/kurwadb/blob/main/docs/adr/0001-key-only-distributed-set.md">The case for it</a>
-          <a class="btn" href="https://github.com/aivandrago/kurwadb/blob/main/ARCHITECTURE.md">Architecture</a>
-          <a class="btn" href="article.html">Write-up</a>
+          <a class="btn" href="#benchmarks">Benchmarks</a>
+          <a class="btn" href="dashboard.html">Dashboard</a>
         </div>
       </div>
 
-      <figure class="ring-card">
-        <svg id="ring" viewBox="0 0 320 320" role="img"
-             aria-label="A hash ring with three nodes. Keys land on the ring and light up the three replicas that own them.">
-          <circle class="ring-track" cx="160" cy="160" r="120"></circle>
-          <g id="ring-vnodes"></g>
-          <g id="ring-keys">
-            <g id="ring-seed">
-              <path class="key-link" d="M 139.2 278.2 Q 160 160 160 40"></path>
-              <path class="key-link" d="M 139.2 278.2 Q 160 160 263.9 220"></path>
-              <path class="key-link" d="M 139.2 278.2 Q 160 160 56.1 220"></path>
-              <circle class="key-dot" cx="139.2" cy="278.2" r="4"></circle>
-            </g>
-          </g>
-          <g class="bobr" aria-hidden="true">
-            <circle class="bobr-disc" cx="160" cy="160" r="46"></circle>
-            <g transform="translate(120 120) scale(0.667)">
-              <circle class="fur" cx="26" cy="43" r="9"></circle>
-              <circle class="fur-in" cx="26" cy="43" r="4"></circle>
-              <circle class="fur" cx="94" cy="43" r="9"></circle>
-              <circle class="fur-in" cx="94" cy="43" r="4"></circle>
-              <ellipse class="fur" cx="60" cy="65" rx="41" ry="37"></ellipse>
-              <ellipse class="muzzle" cx="60" cy="81" rx="29" ry="21"></ellipse>
-              <circle class="eye" cx="45" cy="56" r="5"></circle>
-              <circle class="eye" cx="75" cy="56" r="5"></circle>
-              <circle class="glint" cx="46.7" cy="54.3" r="1.6"></circle>
-              <circle class="glint" cx="76.7" cy="54.3" r="1.6"></circle>
-              <circle class="cheek" cx="30" cy="76" r="8"></circle>
-              <circle class="cheek" cx="90" cy="76" r="8"></circle>
-              <ellipse class="nose" cx="60" cy="69" rx="8.5" ry="6"></ellipse>
-              <rect class="teeth" x="49" y="76" width="22" height="26" rx="4"></rect>
-              <line class="split" x1="60" y1="77" x2="60" y2="101"></line>
-            </g>
-          </g>
-          <g id="ring-nodes">
-            <g class="ring-node n-a"><circle cx="160" cy="40" r="16"></circle><text x="160" y="45">A</text></g>
-            <g class="ring-node n-b"><circle cx="263.9" cy="220" r="16"></circle><text x="263.9" y="225">B</text></g>
-            <g class="ring-node n-c"><circle cx="56.1" cy="220" r="16"></circle><text x="56.1" y="225">C</text></g>
-          </g>
-        </svg>
-        <figcaption>keys landing on the ring, lighting the three replicas that own them</figcaption>
-      </figure>
+      <div>
+        <div class="tiles" role="list" aria-label="Measured at the size of a real agent profile">
+          <div class="tile" role="listitem"><b>91 µs</b><span>vector top-10, recall@10 0.990</span></div>
+          <div class="tile" role="listitem"><b>29 µs</b><span>BM25 full text</span></div>
+          <div class="tile" role="listitem"><b>296 µs</b><span>hybrid search, text + vectors</span></div>
+          <div class="tile" role="listitem"><b>155 µs</b><span>budget write, on disk before the answer</span></div>
+          <div class="tile ok" role="listitem"><b>0</b><span>differences in 99 339 production reads checked against SQLite</span></div>
+          <div class="tile" role="listitem"><b>11.7 MB</b><span>memory with 1 066 items open, about the same as SQLite</span></div>
+        </div>
+        <p class="tiles-note">p50 on a copy of a live DOP Operator profile (1 066 items), 2026-12-26.
+          <a href="https://github.com/aivandrago/kurwadb/blob/main/docs/BENCHMARKS-compare.md">How it was measured</a>.</p>
+      </div>
     </div>
   </header>
 
-
-  <section class="row">
-    <div class="rail"><span class="eyebrow">What it is for</span></div>
+  <section class="row" id="what">
+    <div class="rail"><span class="eyebrow">What it is</span></div>
     <div class="col">
-      <h2>Holding back the things you have already seen</h2>
-      <p>Every job this store is good at is the same job: a flood arrives, and only
-         the ones you have not seen before should get through. That is a dam built
-         out of keys.</p>
-
-      <div class="dam-card">
-        <svg id="dam" viewBox="0 0 640 170" role="img"
-             aria-label="Events flow from the left towards a dam built of logs. Keys seen before are stopped; first-time keys pass through.">
-          <rect class="river" x="0" y="34" width="300" height="104" rx="6"></rect>
-          <g id="dam-logs">
-            <rect class="log" x="292" y="26" width="56" height="15" rx="7.5"></rect>
-            <rect class="log alt" x="286" y="45" width="68" height="15" rx="7.5"></rect>
-            <rect class="log" x="294" y="64" width="52" height="15" rx="7.5"></rect>
-            <rect class="log alt" x="284" y="83" width="72" height="15" rx="7.5"></rect>
-            <rect class="log" x="292" y="102" width="56" height="15" rx="7.5"></rect>
-            <rect class="log alt" x="288" y="121" width="64" height="15" rx="7.5"></rect>
-            <circle class="log-end" cx="299" cy="33.5" r="4"></circle>
-            <circle class="log-end" cx="293" cy="52.5" r="4"></circle>
-            <circle class="log-end" cx="301" cy="71.5" r="4"></circle>
-            <circle class="log-end" cx="291" cy="90.5" r="4"></circle>
-            <circle class="log-end" cx="299" cy="109.5" r="4"></circle>
-            <circle class="log-end" cx="295" cy="128.5" r="4"></circle>
-          </g>
-          <text x="320" y="158" class="chip-text" text-anchor="middle" fill="currentColor" opacity="0.45">the set</text>
-          <g id="dam-flow">
-            <g transform="translate(14 44)"><g>
-              <rect class="chip-body fresh" x="0" y="0" width="86" height="20" rx="10"></rect>
-              <text class="chip-text" x="10" y="14">order:1029</text>
-            </g></g>
-            <g transform="translate(120 92)"><g>
-              <rect class="chip-body dupe" x="0" y="0" width="86" height="20" rx="10"></rect>
-              <text class="chip-text" x="10" y="14">order:1017</text>
-              <text class="chip-mark dupe" x="96" y="14">✕</text>
-            </g></g>
-            <g transform="translate(452 60)"><g>
-              <rect class="chip-body fresh" x="0" y="0" width="86" height="20" rx="10"></rect>
-              <text class="chip-text" x="10" y="14">order:1031</text>
-            </g></g>
-          </g>
-        </svg>
-        <div class="dam-stats">
-          <span>arrived <b id="dam-in">128</b></span>
-          <span class="blocked">already seen <b id="dam-blocked">41</b></span>
-          <span>passed <b id="dam-out">87</b></span>
-        </div>
-      </div>
-
+      <h2>One engine for an agent's memory, its money and its audit</h2>
+      <p>The core is a Rust crate (<code>kurwa-core</code>). A Node N-API binding (<code>@kurwa/core</code>) loads it into the
+        agent's process, and the <code>kurwa</code> command line opens a live store read-only to look inside. One process owns a
+        directory. Every write goes to a write-ahead log, and snapshots are taken from it.</p>
       <dl class="specs">
-        <div class="spec">
-          <dt>Deduplication</dt>
-          <dd>A message bus redelivers. Ask the set whether this event id has been handled, once, from any consumer on any node.</dd>
-        </div>
-        <div class="spec">
-          <dt>Idempotency keys</dt>
-          <dd>The client retried the payment. The second attempt has to find its own key already there — and if the store cannot tell you, it must say so rather than guess.</dd>
-        </div>
-        <div class="spec">
-          <dt>Rate limits</dt>
-          <dd>One key per caller per window, with a TTL the size of the window. The key deletes itself when the window closes.</dd>
-        </div>
-        <div class="spec">
-          <dt>Blocklists and frontiers</dt>
-          <dd>Blocked addresses, revoked tokens, URLs the crawler has already fetched. Membership is the whole question.</dd>
-        </div>
+        <div class="spec"><dt>Records</dt><dd>Typed records with secondary and composite indexes, unique keys, sequences, migrations and TTL per record or per schema.</dd></div>
+        <div class="spec"><dt>Full text</dt><dd>BM25 ranking with Snowball stemming and weighted parts. It can also rank with SQLite FTS5's own terms.</dd></div>
+        <div class="spec"><dt>Vectors</dt><dd>int8 vectors and a static embedding model (potion-base-8M) running in the process: about 6 µs to embed a text, with no model server.</dd></div>
+        <div class="spec"><dt>Hybrid search</dt><dd>Text and vector rankings fused by reciprocal rank (RRF). Filters run first through the field index, and only the rows that pass are scored.</dd></div>
+        <div class="spec"><dt>Vector index</dt><dd>From 5 000 vectors: a binary-code prefilter with int8 rescoring. A recall watchdog widens the rescored set if recall@10 drops below 0.95. HNSW can be switched on when wanted.</dd></div>
+        <div class="spec"><dt>TTL cache</dt><dd>For model answers and anything else that should expire.</dd></div>
+        <div class="spec"><dt>Budget counters</dt><dd>Several counters change together in one atomic add with limits. Over a limit the whole add is refused, never half applied, and the result is on disk before the answer.</dd></div>
+        <div class="spec"><dt>Audit chains</dt><dd>Append-only streams in which each row carries the hash of the one before. They can be verified end to end, and signed checkpoints let old rows be archived without breaking the chain.</dd></div>
+        <div class="spec"><dt>Transactions</dt><dd>Puts, deletes, counter adds and chain rows commit together, with conditions. Key sets cover "seen", "once" and deny lists.</dd></div>
+        <div class="spec"><dt>Inspection</dt><dd><code>kurwa</code> opens a store read-only while the agent is using it: stats, keys, values, search hits with their scores, and checksum and chain verification.</dd></div>
       </dl>
+<pre><span class="k">const</span> { Store } = require(<span class="c">'@kurwa/core'</span>);          <span class="c">// built from bindings/node</span>
+<span class="k">const</span> s = Store.open(<span class="c">'./memory'</span>);                 <span class="c">// one process per directory</span>
+s.put(<span class="c">'facts'</span>, { id: 1, body: <span class="c">'{"source":"runbook"}'</span>, fields: { service: <span class="c">'web'</span> },
+                 text: <span class="c">'Restart the web service with systemctl'</span> });
+s.search(<span class="c">'facts'</span>, { text: <span class="c">'restart web'</span>, filters: { service: <span class="c">'web'</span> }, k: 3 });
+s.counterAdd([{ name: <span class="c">'spend:day'</span>, delta: 120, limit: 5000 }]);  <span class="c">// refused over the limit</span>
+s.chainAppend(<span class="c">'audit'</span>, { at: Date.now(), actor: <span class="c">'agent'</span>, kind: <span class="c">'run'</span>, data: <span class="c">'kubectl get pods'</span> });</pre>
     </div>
   </section>
 
-  <section class="row">
-    <div class="rail"><span class="eyebrow">The record</span></div>
+  <section class="row" id="benchmarks">
+    <div class="rail"><span class="eyebrow">Benchmarks</span></div>
     <div class="col">
-      <h2>What is missing is the point</h2>
-      <div class="records">
-        <div class="rec">
-          <span class="eyebrow">a key-value store</span>
-          <code>{key, <span class="gone">value</span>, version…}</code>
-          <p>Two writes disagree about the value, so something has to choose: vector
-             clocks and siblings, a merge function, or a silent loss.</p>
-        </div>
-        <div class="rec ours">
-          <span class="eyebrow">kurwadb</span>
-          <code>{key, lamport, node, alive?, wall, expires_at}</code>
-          <p>Nothing to disagree about but existence, so the merge is a comparison
-             of two numbers. There is no room for a value, and that is the feature.</p>
-        </div>
+      <h2>Against LanceDB, Chroma, sqlite-vec and Qdrant</h2>
+      <p>The test is an agent's memory: the facts and document chunks of one DOP Operator workspace, searched before every
+        model call, plus the small durable writes around them. All five engines get the same data, the same potion-base-8M
+        vectors (256 dimensions), the same queries (362 real ones on the copy) and the same k = 10. Each runs in its natural
+        local mode. Measured 2026-12-26, 5 runs, medians.</p>
+      <div class="charts">
+<figure class="chart"><figcaption class="chart-title">At DOP's size: 1 066 items, a copy of a live profile · p50, lower is better, log scale</figcaption>
+<div class="cg"><div class="cg-name">vector top-10</div>
+<div class="cb ours"><span class="cb-e">KurwaDB</span><span class="cb-t"><i style="--w:24.0%"></i></span><span class="cb-v">91.2 µs <small>recall 0.990</small></span></div>
+<div class="cb"><span class="cb-e">Qdrant</span><span class="cb-t"><i style="--w:49.5%"></i></span><span class="cb-v">957 µs <small>recall 1.000</small></span></div>
+<div class="cb"><span class="cb-e">LanceDB</span><span class="cb-t"><i style="--w:60.5%"></i></span><span class="cb-v">2.62 ms <small>recall 1.000</small></span></div>
+<div class="cb"><span class="cb-e">sqlite-vec</span><span class="cb-t"><i style="--w:50.6%"></i></span><span class="cb-v">1.06 ms <small>recall 1.000</small></span></div>
+<div class="cb"><span class="cb-e">Chroma</span><span class="cb-t"><i style="--w:50.6%"></i></span><span class="cb-v">1.06 ms <small>recall 0.989</small></span></div>
+</div>
+<div class="cg"><div class="cg-name">filtered by node</div>
+<div class="cb ours"><span class="cb-e">KurwaDB</span><span class="cb-t"><i style="--w:18.8%"></i></span><span class="cb-v">56.7 µs</span></div>
+<div class="cb"><span class="cb-e">Qdrant</span><span class="cb-t"><i style="--w:49.1%"></i></span><span class="cb-v">921 µs</span></div>
+<div class="cb"><span class="cb-e">LanceDB</span><span class="cb-t"><i style="--w:60.5%"></i></span><span class="cb-v">2.64 ms</span></div>
+<div class="cb"><span class="cb-e">sqlite-vec</span><span class="cb-t"><i style="--w:42.3%"></i></span><span class="cb-v">490 µs</span></div>
+<div class="cb"><span class="cb-e">Chroma</span><span class="cb-t"><i style="--w:55.4%"></i></span><span class="cb-v">1.64 ms</span></div>
+</div>
+<div class="cg"><div class="cg-name">full text (BM25)</div>
+<div class="cb ours"><span class="cb-e">KurwaDB</span><span class="cb-t"><i style="--w:11.6%"></i></span><span class="cb-v">29.0 µs</span></div>
+<div class="cb"><span class="cb-e">Qdrant</span><span class="cb-t"><i style="--w:49.5%"></i></span><span class="cb-v">951 µs</span></div>
+<div class="cb"><span class="cb-e">LanceDB</span><span class="cb-t"><i style="--w:54.6%"></i></span><span class="cb-v">1.53 ms</span></div>
+<div class="cb"><span class="cb-e">sqlite-vec</span><span class="cb-t"><i style="--w:46.6%"></i></span><span class="cb-v">732 µs</span></div>
+<div class="cb na"><span class="cb-e">Chroma</span><span class="cb-t"></span><span class="cb-v">none locally</span></div>
+</div>
+<div class="cg"><div class="cg-name">hybrid</div>
+<div class="cb ours"><span class="cb-e">KurwaDB</span><span class="cb-t"><i style="--w:36.8%"></i></span><span class="cb-v">296 µs</span></div>
+<div class="cb"><span class="cb-e">Qdrant</span><span class="cb-t"><i style="--w:52.7%"></i></span><span class="cb-v">1.28 ms</span></div>
+<div class="cb"><span class="cb-e">LanceDB</span><span class="cb-t"><i style="--w:66.6%"></i></span><span class="cb-v">4.60 ms</span></div>
+<div class="cb"><span class="cb-e">sqlite-vec</span><span class="cb-t"><i style="--w:58.1%"></i></span><span class="cb-v">2.10 ms</span></div>
+<div class="cb na"><span class="cb-e">Chroma</span><span class="cb-t"></span><span class="cb-v">none locally</span></div>
+</div>
+<div class="axis" aria-hidden="true"><span></span><span>10µs</span><span>100µs</span><span>1ms</span><span>10ms</span><span>100ms</span></div></figure>
+<figure class="chart"><figcaption class="chart-title">×100: 106 000 items, synthetic · p50, lower is better, log scale</figcaption>
+<div class="cg"><div class="cg-name">vector top-10</div>
+<div class="cb ours"><span class="cb-e">KurwaDB</span><span class="cb-t"><i style="--w:47.4%"></i></span><span class="cb-v">788 µs <small>recall 0.985</small></span></div>
+<div class="cb"><span class="cb-e">Qdrant</span><span class="cb-t"><i style="--w:39.8%"></i></span><span class="cb-v">392 µs <small>recall 0.700</small></span></div>
+<div class="cb"><span class="cb-e">LanceDB</span><span class="cb-t"><i style="--w:56.6%"></i></span><span class="cb-v">1.83 ms <small>recall 0.611</small></span></div>
+<div class="cb"><span class="cb-e">sqlite-vec</span><span class="cb-t"><i style="--w:84.6%"></i></span><span class="cb-v">24.1 ms <small>recall 1.000</small></span></div>
+<div class="cb"><span class="cb-e">Chroma</span><span class="cb-t"><i style="--w:61.0%"></i></span><span class="cb-v">2.75 ms <small>recall 0.836</small></span></div>
+</div>
+<div class="cg"><div class="cg-name">filtered by node</div>
+<div class="cb ours"><span class="cb-e">KurwaDB</span><span class="cb-t"><i style="--w:12.5%"></i></span><span class="cb-v">31.6 µs</span></div>
+<div class="cb"><span class="cb-e">Qdrant</span><span class="cb-t"><i style="--w:37.4%"></i></span><span class="cb-v">313 µs</span></div>
+<div class="cb"><span class="cb-e">LanceDB</span><span class="cb-t"><i style="--w:53.7%"></i></span><span class="cb-v">1.41 ms</span></div>
+<div class="cb"><span class="cb-e">sqlite-vec</span><span class="cb-t"><i style="--w:34.0%"></i></span><span class="cb-v">229 µs</span></div>
+<div class="cb"><span class="cb-e">Chroma</span><span class="cb-t"><i style="--w:89.9%"></i></span><span class="cb-v">39.6 ms</span></div>
+</div>
+<div class="cg"><div class="cg-name">full text (BM25)</div>
+<div class="cb ours"><span class="cb-e">KurwaDB</span><span class="cb-t"><i style="--w:41.6%"></i></span><span class="cb-v">461 µs</span></div>
+<div class="cb"><span class="cb-e">Qdrant</span><span class="cb-t"><i style="--w:39.5%"></i></span><span class="cb-v">380 µs</span></div>
+<div class="cb"><span class="cb-e">LanceDB</span><span class="cb-t"><i style="--w:49.7%"></i></span><span class="cb-v">973 µs</span></div>
+<div class="cb"><span class="cb-e">sqlite-vec</span><span class="cb-t"><i style="--w:82.1%"></i></span><span class="cb-v">19.2 ms</span></div>
+<div class="cb na"><span class="cb-e">Chroma</span><span class="cb-t"></span><span class="cb-v">none locally</span></div>
+</div>
+<div class="cg"><div class="cg-name">hybrid</div>
+<div class="cb ours"><span class="cb-e">KurwaDB</span><span class="cb-t"><i style="--w:53.8%"></i></span><span class="cb-v">1.42 ms</span></div>
+<div class="cb"><span class="cb-e">Qdrant</span><span class="cb-t"><i style="--w:44.2%"></i></span><span class="cb-v">588 µs</span></div>
+<div class="cb"><span class="cb-e">LanceDB</span><span class="cb-t"><i style="--w:54.6%"></i></span><span class="cb-v">1.53 ms</span></div>
+<div class="cb"><span class="cb-e">sqlite-vec</span><span class="cb-t"><i style="--w:91.4%"></i></span><span class="cb-v">45.2 ms</span></div>
+<div class="cb na"><span class="cb-e">Chroma</span><span class="cb-t"></span><span class="cb-v">none locally</span></div>
+</div>
+<div class="axis" aria-hidden="true"><span></span><span>10µs</span><span>100µs</span><span>1ms</span><span>10ms</span><span>100ms</span></div></figure>
       </div>
-    </div>
-  </section>
-
-  <section class="row">
-    <div class="rail"><span class="eyebrow">Try it</span></div>
-    <div class="col">
-      <h2>Kill a node and watch what does not happen</h2>
-      <p>The replica set for a key does not move when a node goes down — it keeps
-         its share of the keyspace, and the writes it misses are kept for it.
-         Click a node.</p>
-
-      <div class="sim">
-        <div class="sim-head">
-          <span class="eyebrow">n = 3 · r = 2 · w = 2</span>
-          <div class="sim-controls">
-            <button class="sim-btn" id="sim-write" type="button">Write a key</button>
-            <button class="sim-btn" id="sim-toggle" type="button">Pause</button>
-            <button class="sim-btn" id="sim-reset" type="button">Reset</button>
-          </div>
-        </div>
-        <div class="sim-nodes" id="sim-nodes">
-          <button type="button" class="node-btn" data-up="true"><div class="node-name">node A</div><div class="node-state">reachable</div><div class="bar"><i style="width:100%"></i></div><div class="stat"><span>keys held</span><span>24</span></div><div class="stat"><span>hints waiting</span><span>0</span></div></button>
-          <button type="button" class="node-btn" data-up="true"><div class="node-name">node B</div><div class="node-state">reachable</div><div class="bar"><i style="width:100%"></i></div><div class="stat"><span>keys held</span><span>24</span></div><div class="stat"><span>hints waiting</span><span>0</span></div></button>
-          <button type="button" class="node-btn" data-up="true"><div class="node-name">node C</div><div class="node-state">reachable</div><div class="bar"><i style="width:100%"></i></div><div class="stat"><span>keys held</span><span>24</span></div><div class="stat"><span>hints waiting</span><span>0</span></div></button>
-        </div>
-        <div class="sim-foot">
-          <div class="verdict ok" id="sim-verdict">:ok — 3 of 3 replicas took the write</div>
-          <p class="sim-note" id="sim-note">A simulation of the behaviour the cluster tests assert, not a live cluster. Counters are illustrative.</p>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <section class="row">
-    <div class="rail"><span class="eyebrow">Why</span></div>
-    <div class="col">
-      <h2>The chain</h2>
-      <ol class="chain">
-        <li>A key has no contents.</li>
-        <li>Two concurrent writes cannot disagree about anything but existence.</li>
-        <li>Merging replicas is comparing <code>{lamport, node}</code>. A total order.</li>
-        <li>So no vector clocks, no siblings, no merge function in the application.</li>
-        <li>And no leader: any node coordinates any key.</li>
-      </ol>
-    </div>
-  </section>
-
-  <section class="row">
-    <div class="rail"><span class="eyebrow">What it buys</span></div>
-    <div class="col">
-      <h2>Six properties this was all for</h2>
-      <dl class="specs">
-        <div class="spec">
-          <dt>No leader</dt>
-          <dd>Nothing to elect, no pause on failover. Losing a node costs capacity, not availability.</dd>
-        </div>
-        <div class="spec">
-          <dt>Self-healing</dt>
-          <dd>A node that was away keeps its share of the ring, and the writes it missed are kept durably and replayed when it returns — and a background pass compares replicas and fixes what drifted even when nobody read the keys. Nobody asks the beaver to repair the dam; it turns up with the logs.</dd>
-        </div>
-        <div class="spec">
-          <dt>Error ≠ absent</dt>
-          <dd>An unreachable quorum is a <code>503</code>, never a <code>false</code>. This is exactly where cache-based deduplication lies to you.</dd>
-        </div>
-        <div class="spec">
-          <dt>339 ns</dt>
-          <dd>A local membership check is one <code>:ets.lookup</code> in the caller's own process — no mailbox, no copy.</dd>
-        </div>
-        <div class="spec">
-          <dt>Keys expire</dt>
-          <dd>A TTL becomes an absolute instant once, so every replica reaches the same verdict on its own. An expired key needs no tombstone to stay gone.</dd>
-        </div>
-        <div class="spec">
-          <dt>3 bytes per key</dt>
-          <dd>The on-disk engine keeps a Bloom filter in RAM instead of the keys — ten times less memory than Redis, and a key that <em>is not</em> there is answered in 200 ns without touching the disk, and one that is in 3.6 µs. That check is the one function written in Rust.</dd>
-        </div>
-        <div class="spec">
-          <dt>It mounts</dt>
-          <dd>The core knows nothing about protocols, so the store also speaks 9P: <code>ls</code>, <code>cat</code>, <code>stat</code> instead of admin endpoints.</dd>
-        </div>
-      </dl>
-    </div>
-  </section>
-
-  <section class="row">
-    <div class="rail"><span class="eyebrow">API</span></div>
-    <div class="col">
-      <h2>Four operations</h2>
-<pre><span class="k">Kurwa</span>.add(<span class="c">"order:1029"</span>)      <span class="c">#=> :ok</span>
-<span class="k">Kurwa</span>.member?(<span class="c">"order:1029"</span>)  <span class="c">#=> true</span>
-<span class="k">Kurwa</span>.delete(<span class="c">"order:1029"</span>)   <span class="c">#=> :ok</span>
-<span class="k">Kurwa</span>.count()                   <span class="c">#=> {:ok, %{approximate: 1, ...}}</span>
-
-<span class="k">Kurwa</span>.add(<span class="c">"seen:event:88"</span>, ttl: <span class="k">:timer</span>.minutes(10))</pre>
-      <p>Plus named sets and algebra over them, resolved at read time and copying
-         nothing: <code>member_any?(["blacklist", "greylist"], key)</code>. The sets
-         themselves can be listed, because a set name is just a key in a reserved
-         set — so it replicates and repairs itself like everything else.</p>
-    </div>
-  </section>
-
-  <section class="row">
-    <div class="rail"><span class="eyebrow">Measured</span></div>
-    <div class="col">
-      <h2>Speed is part of the contract</h2>
-
-      <div class="pledge">
-        <p><b>A release that is slower than the one before it is a broken release.</b>
-           The regression is the bug, not the new baseline.</p>
-        <p>Which is only worth saying if it can be checked, so every figure here comes
-           from a script in <code>bench/</code>, every version gets a column in
-           <a href="https://github.com/aivandrago/kurwadb/blob/main/PERFORMANCE.md">PERFORMANCE.md</a>,
-           and when two versions are compared they are measured on the same day, in turns,
-           so the machine's mood lands on both. 0.17.0 was held back twice by that rule:
-           counters for the dashboard cost 7% on reads and 20% on PostgreSQL until they
-           did not.</p>
-      </div>
-
-      <div class="stats">
-        <div class="stat-card"><b data-count="350" data-unit=" ns">350 ns</b><span>a local membership check</span></div>
-        <div class="stat-card"><b data-count="98600" data-unit="/s">98 600/s</b><span>quorum reads, 3 nodes, 64 clients</span></div>
-        <div class="stat-card"><b data-count="136500" data-unit="/s">136 500/s</b><span><code>GET /k/:key</code>, one node</span></div>
-        <div class="stat-card"><b data-count="544000" data-unit="/s">544 000/s</b><span>keys through <code>POST /batch</code></span></div>
-        <div class="stat-card"><b data-count="3" data-unit=".0 B">3.0 B</b><span>RAM per key, on-disk engine</span></div>
-      </div>
-
-      <h3>Release over release</h3>
-      <p>Reads a second across three nodes with a quorum of two, 64 concurrent clients,
-         each version measured with <code>bench/cluster.exs</code>:</p>
-      <div class="bars" data-bars>
-        <div class="bar-row"><span class="ver">0.1.0</span><span class="track"><i style="--w:60%"></i></span><span class="val">59 100</span></div>
-        <div class="bar-row"><span class="ver">0.4.0</span><span class="track"><i style="--w:61.8%"></i></span><span class="val">60 900</span></div>
-        <div class="bar-row"><span class="ver">0.8.0</span><span class="track"><i style="--w:48.7%"></i></span><span class="val">48 000 *</span></div>
-        <div class="bar-row"><span class="ver">0.9.0</span><span class="track"><i style="--w:69.6%"></i></span><span class="val">68 600</span></div>
-        <div class="bar-row"><span class="ver">0.11.0</span><span class="track"><i style="--w:68.7%"></i></span><span class="val">67 700</span></div>
-        <div class="bar-row"><span class="ver">0.17.0</span><span class="track"><i style="--w:68.8%"></i></span><span class="val">67 800</span></div>
-        <div class="bar-row hot"><span class="ver">0.18.0</span><span class="track"><i style="--w:100%"></i></span><span class="val">98 600</span></div>
-      </div>
-      <p class="bars-note">* measured after an OS update that slowed every version on this
-         machine; 0.4.0 re-measured the same day read 44 300. 0.9.0 started one process per
-         quorum instead of two; 0.18.0 stopped asking replicas it did not need.</p>
-
-      <p>And one key, in-process, on one node - <code>Kurwa.member?</code>, lower is better:</p>
-      <div class="bars" data-bars>
-        <div class="bar-row"><span class="ver">0.1.0</span><span class="track"><i style="--w:100%"></i></span><span class="val">3.15 µs</span></div>
-        <div class="bar-row"><span class="ver">0.4.0</span><span class="track"><i style="--w:93%"></i></span><span class="val">2.94 µs</span></div>
-        <div class="bar-row"><span class="ver">0.9.0</span><span class="track"><i style="--w:71%"></i></span><span class="val">2.23 µs</span></div>
-        <div class="bar-row"><span class="ver">0.11.0</span><span class="track"><i style="--w:39%"></i></span><span class="val">1.24 µs</span></div>
-        <div class="bar-row hot"><span class="ver">0.17.0</span><span class="track"><i style="--w:33%"></i></span><span class="val">1.03 µs</span></div>
-      </div>
-      <p class="bars-note">0.11.0 answers inline when the only replica is the node itself;
-         0.17.0 reads its settings from <code>:persistent_term</code> instead of
-         <code>Application.get_env</code>, five or six times a request.</p>
-
-      <h3 id="fanout">Why 0.18.0 reads half again as fast</h3>
-      <p>A quorum read needs r answers. Until 0.18.0 the coordinator asked all n replicas
-         and kept the first r; but any r replicas overlap every write's w, because
-         r + w &gt; n, so the extra answers were only traffic. Now it asks r - itself first
-         when it holds a copy, since it answers inline - and the rest only if those are
-         slower than 10 ms. Same answer, a third of the messages:</p>
-      <div class="fanout">
-        <svg id="fanout" viewBox="0 0 640 220" role="img" aria-labelledby="fanout-title">
-          <title id="fanout-title">A client reads a key through node A, which holds a copy; asking all n, A also asks B and C; asking r, only B</title>
-          <path class="fo-link" id="fo-cl" d="M 92 110 L 222 110"/>
-          <path class="fo-link" id="fo-ab" d="M 300 96 Q 400 40 498 52"/>
-          <path class="fo-link" id="fo-ac" d="M 300 124 Q 400 180 498 168"/>
-          <g class="fo-node"><rect x="18" y="86" width="74" height="48" rx="10" fill="var(--accent-soft)"/><text x="55" y="108">client</text><text class="sub" x="55" y="123">has(key)</text></g>
-          <g class="fo-node"><rect x="222" y="78" width="80" height="64" rx="12" fill="var(--sun-soft)"/><text x="262" y="104">node A</text><text class="sub" x="262" y="119">coordinator</text><text class="sub" x="262" y="132">+ its copy</text></g>
-          <g class="fo-node"><rect x="498" y="28" width="80" height="50" rx="12" fill="var(--teal-soft)"/><text x="538" y="51">node B</text><text class="sub" x="538" y="66">replica</text></g>
-          <g class="fo-node"><rect x="498" y="144" width="80" height="50" rx="12" fill="var(--teal-soft)" id="fo-c-box"/><text x="538" y="167">node C</text><text class="sub" x="538" y="182" id="fo-c-sub">replica</text></g>
-          <g id="fo-msgs"></g>
-        </svg>
-        <div class="fanout-bar">
-          <span class="seg" role="group" aria-label="Read fan-out">
-            <button type="button" id="fo-all" aria-pressed="false">Ask all n (≤0.17)</button>
-            <button type="button" id="fo-r" aria-pressed="true">Ask r (0.18)</button>
-          </span>
-          <span class="fanout-read">replicas asked over the network per read: <b id="fo-count">1</b> · reads/s, 3 nodes, 64 clients: <b id="fo-rate">98 600</b></span>
-        </div>
-      </div>
-      <p>Measured both ways the same day with <code>KURWA_READ_FANOUT=all</code> against the
-         default: reads under load <b>63 900 → 98 600 a second (+54%)</b>, one read alone
-         <b>39.7 → 36.7 µs</b>, writes unchanged - they still go to all n, as they must.
-         kurwadb's own JavaScript and Go clients compute the ring and send each key to one
-         of its replicas, which on five nodes takes reads from 44 500 to 55 400 a second.</p>
-
-      <h3>Both protocols, one path</h3>
-      <p>One node, 64 clients, the protocol's own benchmark tool driving it. They land close
-         together because none of them is what a request costs - the path behind the wire
-         is the same for all of them:</p>
-      <div class="scroll">
-        <table>
-          <thead><tr><th scope="col">Protocol</th><th scope="col">Driven by</th><th scope="col">Membership checks / sec</th></tr></thead>
-          <tbody>
-            <tr><td>HTTP</td><td><code>ab</code> ×4, keep-alive</td><td class="num">136 500</td></tr>
-            <tr><td>Redis (RESP)</td><td><code>redis-benchmark</code></td><td class="num">110 700 – 129 000</td></tr>
-          </tbody>
-        </table>
-      </div>
-
-      <h3>Against Redis, on the same machine</h3>
-      <p>Not our numbers against someone's published ones - Redis 8.0.3 built here, both
-         servers run one at a time, and since kurwadb speaks RESP the same
-         <code>redis-benchmark</code> drives both: four threads, 64 connections, runs on 6 and
-         9 October 2026. <code>bench/versus.sh</code> reproduces it.</p>
+      <p class="legend">Every engine is shown with its fastest documented local configuration: the default or the one tuned for
+        this size. Recall@10 is measured against exact f32 search. Chroma has no ranked full text in local mode. KurwaDB's
+        figures are for the current code (vector index of ADR 0020).</p>
 
       <div class="scroll">
         <table>
-          <thead>
-            <tr><th scope="col">1M keys, 13 bytes each</th><th scope="col">RAM per key</th><th scope="col"><code>SISMEMBER</code>/sec</th><th scope="col">pipelined ×16</th></tr>
-          </thead>
+          <caption>At DOP's size: a copy of a live profile, 1 066 items</caption>
+          <thead><tr><th scope="col">p50</th><th scope="col" class="ours">KurwaDB</th><th scope="col">Qdrant (gRPC)</th><th scope="col">LanceDB</th><th scope="col">sqlite-vec + FTS5</th><th scope="col">Chroma</th></tr></thead>
           <tbody>
-            <tr><td>Redis 8.0.3</td><td class="num">30.2 B</td><td class="num">129–160k</td><td class="num">1.31–1.83M</td></tr>
-            <tr><td>kurwadb in-memory, RESP</td><td class="num">128.1 B</td><td class="num">111–129k</td><td class="num">0.61–0.91M</td></tr>
-            <tr><td>kurwadb in-memory, HTTP + JSON</td><td class="num">128.1 B</td><td class="num">124–137k</td><td class="num">—</td></tr>
-            <tr><td>kurwadb on-disk, hit from disk</td><td class="num">3.0 B</td><td class="num">93k</td><td class="num">—</td></tr>
-            <tr><td>kurwadb on-disk, miss</td><td class="num">3.0 B</td><td class="num">119k</td><td class="num">—</td></tr>
-            <tr><td>kurwadb, 3-node quorum (0.18.0)</td><td class="num">—</td><td class="num">99k</td><td class="num">—</td></tr>
+            <tr><th scope="row">vector top-10</th><td class="num ours best">91.2 µs<small>recall 0.990</small></td><td class="num">957 µs<small>1.000</small></td><td class="num">2.62 ms<small>1.000</small></td><td class="num">1.06 ms<small>1.000</small></td><td class="num">1.06 ms<small>0.989</small></td></tr>
+            <tr><th scope="row">filtered by node</th><td class="num ours best">56.7 µs</td><td class="num">921 µs</td><td class="num">2.64 ms</td><td class="num">490 µs</td><td class="num">1.64 ms</td></tr>
+            <tr><th scope="row">full text</th><td class="num ours best">29.0 µs</td><td class="num">951 µs</td><td class="num">1.53 ms</td><td class="num">732 µs</td><td class="num">none</td></tr>
+            <tr><th scope="row">hybrid</th><td class="num ours best">296 µs</td><td class="num">1.28 ms</td><td class="num">4.60 ms</td><td class="num">2.10 ms</td><td class="num">none</td></tr>
+            <tr><th scope="row">durable write</th><td class="num ours best">155 µs<small>1 fdatasync</small></td><td class="num">1.02 ms<small>1 msync</small></td><td class="num">3.09 ms<small>no fsync seen</small></td><td class="num">202 µs<small>WAL, 1 fsync</small></td><td class="num">9.64 ms<small>8 fsyncs</small></td></tr>
+            <tr><th scope="row">open + first query</th><td class="num ours">10.7 ms</td><td class="num">210 ms<small>server start</small></td><td class="num">23.8 ms</td><td class="num best">6.69 ms</td><td class="num">101 ms</td></tr>
+            <tr><th scope="row">memory (RSS)</th><td class="num ours">11.7 MB</td><td class="num">10.1 MB<small>+ server 163 MB</small></td><td class="num">113 MB</td><td class="num best">11.6 MB</td><td class="num">33.7 MB</td></tr>
+            <tr><th scope="row">disk</th><td class="num ours best">2.08 MB</td><td class="num">6.60 MB</td><td class="num">9.52 MB</td><td class="num">4.33 MB</td><td class="num">14.6 MB</td></tr>
           </tbody>
         </table>
       </div>
-      <p>Redis is <b>4× more memory-efficient</b> than the in-memory engine - part of that is
-         the Lamport stamp, origin, tombstone flag and expiry we store and it does not, the
-         rest is BEAM overhead. The on-disk engine is <b>10× better than Redis</b>, because
-         what it keeps in RAM is a Bloom filter rather than the keys. On throughput
-         <b>Redis is the faster single server</b>: 10–20% one request at a time, 1.5–2×
-         pipelined, with the same client and protocol on both sides, so it is the cost of a
-         request inside kurwadb, not the wire. A three-node kurwadb, every read confirmed by
-         two machines, now answers at three quarters of single-node Redis.</p>
-      <p>So the case for it is not speed on one node. It is a set that outgrows RAM and is
-         still answered exactly, writes acknowledged by two machines instead of one, and no
-         primary to fail over from -
-         <a href="article.html#where-this-should-beat-what-people-use-today">the long version</a>.</p>
-
-      <p>Apple M4, 10 cores; all three nodes share that one CPU, <code>n=3 r=2 w=2</code>.
-         128 bytes for a 13-byte key, 152 for a 36-byte one — <em>jaki gruby</em>, and
-         measured rather than guessed.</p>
+      <div class="scroll">
+        <table>
+          <caption>×100: 106 000 items, synthetic, in the same shape</caption>
+          <thead><tr><th scope="col">p50</th><th scope="col" class="ours">KurwaDB</th><th scope="col">Qdrant (gRPC)</th><th scope="col">LanceDB</th><th scope="col">sqlite-vec + FTS5</th><th scope="col">Chroma</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">vector top-10</th><td class="num ours">788 µs<small>recall 0.985</small></td><td class="num best">392 µs<small>recall 0.700</small></td><td class="num">1.83 ms<small>0.611</small></td><td class="num">24.1 ms<small>1.000 (exact)</small></td><td class="num">2.75 ms<small>0.836</small></td></tr>
+            <tr><th scope="row">filtered by node</th><td class="num ours best">31.6 µs</td><td class="num">313 µs</td><td class="num">1.41 ms</td><td class="num">229 µs</td><td class="num">39.6 ms</td></tr>
+            <tr><th scope="row">full text</th><td class="num ours">461 µs</td><td class="num best">380 µs</td><td class="num">973 µs</td><td class="num">19.2 ms</td><td class="num">none</td></tr>
+            <tr><th scope="row">hybrid</th><td class="num ours">1.42 ms</td><td class="num best">588 µs</td><td class="num">1.53 ms</td><td class="num">45.2 ms</td><td class="num">none</td></tr>
+            <tr><th scope="row">open + first query</th><td class="num ours">368 ms</td><td class="num">141 ms</td><td class="num best">11.8 ms</td><td class="num">27.9 ms</td><td class="num">90.1 ms</td></tr>
+            <tr><th scope="row">memory (RSS)</th><td class="num ours">348 MB</td><td class="num">10.2 MB<small>+ server 452 MB</small></td><td class="num">139 MB</td><td class="num best">12.3 MB</td><td class="num">197 MB</td></tr>
+            <tr><th scope="row">disk</th><td class="num ours">233 MB</td><td class="num">423 MB</td><td class="num best">194 MB</td><td class="num">337 MB</td><td class="num">1 076 MB</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="legend">● marks the best figure in each row. Vector search at ×100: KurwaDB is the fastest of the five at
+        recall ≥ 0.95. Qdrant answers 2× faster at recall 0.700; none of the indexed engines reaches 0.95 on this synthetic set.
+        At ×10 (10 600 items) KurwaDB is the fastest of the five on every search: vector 102 µs against Qdrant's 400 µs,
+        hybrid 184 µs against 525 µs, filtered 18.4 µs against 297 µs.</p>
+      <p class="small">Machines: the real copy ran on a 6-vCPU AMD EPYC KVM guest, each container capped at 3 CPUs. The synthetic
+        sets ran on a MacBook Air M4 under Docker, each container capped at 4 CPUs, and fsync latency there is not a device
+        flush, so durable writes are compared only on the real copy. Versions: kurwa-core 0.1.0, @lancedb/lancedb 0.42.1,
+        sqlite-vec 0.1.9 in SQLite 3.54.1 (node:sqlite, Node 22.24.0), chromadb 1.5.9, Qdrant 1.21.0 with qdrant-client 1.21.0.
+        Node engines were timed from Node and Python engines from Python.</p>
+      <div class="actions">
+        <a class="btn primary" href="https://github.com/aivandrago/kurwadb/blob/main/docs/BENCHMARKS-compare.md">Full report on GitHub</a>
+        <a class="btn" href="https://github.com/aivandrago/kurwadb/tree/main/bench/compare">Scripts to rerun it</a>
+      </div>
     </div>
   </section>
 
-  <section class="row">
-    <div class="rail"><span class="eyebrow">Inside</span></div>
-    <div class="col">
-      <h2>How it fits together</h2>
-      <figure>
-        <div class="plate"><img src="adr/components.svg" alt="Component stack: HTTP and 9P frontends over the key and named-set API, the extractor cache, a leaderless coordinator holding placement, quorum and handoff, and three replicas each with an ETS table and a write-ahead log" loading="lazy"></div>
-        <figcaption>Every cost on the diagram was measured, not estimated.</figcaption>
-      </figure>
-      <figure>
-        <div class="plate"><img src="adr/write-path.svg" alt="Sequence diagram of a write: the coordinator stamps one record, sends it to two reachable replicas, answers ok once two acknowledge, and keeps a hint for the third" loading="lazy"></div>
-        <figcaption>A write with one replica down, and the hint that heals it.</figcaption>
-      </figure>
-      <figure>
-        <div class="plate"><img src="adr/read-path.svg" alt="Sequence diagram of a read: the cache answers hits without touching the network, a miss becomes one quorum read, answers merge by highest lamport, and the replica that was behind is repaired" loading="lazy"></div>
-        <figcaption>A read: cache, merge, and repair of whoever was behind.</figcaption>
-      </figure>
-    </div>
-  </section>
-
-  <section class="row">
-    <div class="rail"><span class="eyebrow">9P</span></div>
-    <div class="col">
-      <h2>The database as a filesystem</h2>
-      <p><code>stat</code> is the membership check, <code>create</code> is the add,
-         <code>remove</code> is the delete. Not a metaphor — the same data model.</p>
-<pre>9p -a localhost:564 ls /
-<span class="c">ctl  stats  ring  keys  b64  sets</span>
-
-9p -a localhost:564 read ring
-<span class="c">member kurwa1@10.0.0.1 up
-member kurwa2@10.0.0.2 up
-member kurwa3@10.0.0.3 down</span>
-
-<span class="k">echo</span> compact | 9p -a localhost:564 write ctl</pre>
-      <p>No SDK, no vendor CLI. The key directories deliberately refuse to be
-         listed: there are no scans here, and an empty listing would be a lie.</p>
-    </div>
-  </section>
-
-  <section class="row">
-    <div class="rail"><span class="eyebrow">Redis</span></div>
-    <div class="col">
-      <h2>redis-cli, and the Redis driver you already have</h2>
-      <p>kurwadb speaks RESP2 and RESP3. Redis sets are named sets, Redis keys are the default set, and
-         the idempotency check works as it does against Redis:</p>
-<pre><span class="k">SET</span> order:1 x <span class="k">EX</span> 3600 <span class="k">NX</span>     <span class="c">OK</span>
-<span class="k">SET</span> order:1 x <span class="k">EX</span> 3600 <span class="k">NX</span>     <span class="c">(nil)</span>
-<span class="k">SADD</span> seen:orders a b         <span class="c">(integer) 2</span>
-<span class="k">GET</span> order:1                  <span class="c">ERR kurwadb stores keys without values</span></pre>
-      <p>There are no values, so <code>GET</code> refuses rather than invent one.
-         <code>SET NX</code> has one winner among concurrent callers, as on Redis — not
-         from a single thread but from a majority of replicas, and <code>WATCH</code>
-         aborts an <code>EXEC</code> when a watched key changed.</p>
-    </div>
-  </section>
-
-  <section class="row">
-    <div class="rail"><span class="eyebrow">Watch</span></div>
-    <div class="col">
-      <h2>See the requests move</h2>
-      <p>Every node serves a dashboard at <code>/dashboard</code>: each node's frontends,
-         coordinator, replica layer and shards, with requests drawn travelling between
-         them - from a client into a frontend, down to a shard, across to the other
-         replicas - and every open connection named by the application it said it was.
-         The counters behind it are one atomic add per layer per request, and the release
-         that added them was held until it was no slower than the one before.</p>
-      <p class="actions" style="margin-top:14px"><a class="btn primary" href="dashboard.html">Open the live demo</a></p>
-      <p>The demo runs on simulated data in your browser: three nodes, a dozen clients, and
-         a node that fails every couple of minutes so you can watch its clients move.</p>
-    </div>
-  </section>
-
-  <section class="row">
-    <div class="rail"><span class="eyebrow">Clients</span></div>
-    <div class="col">
-      <h2>Its own clients, for when a driver is not enough</h2>
-      <p>Any Redis driver works, but a generic driver talks to one
-         address. kurwadb's own clients - <a href="https://github.com/aivandrago/kurwadb/tree/main/clients/js">JavaScript</a>,
-         no dependencies, and <a href="https://github.com/aivandrago/kurwadb/tree/main/clients/go">Go</a>,
-         standard library only - learn every node from one, rebuild the ring bit for bit,
-         send each key to one of its replicas, and move off a node that fails.</p>
-<pre><span class="k">const</span> db = <span class="k">await</span> connect({ nodes: [<span class="c">"10.0.0.1:6379"</span>], password })
-<span class="k">await</span> db.addNew(<span class="c">"payment:7f3a"</span>)   <span class="c">// true for exactly one caller, cluster-wide</span>
-<span class="k">await</span> db.has(<span class="c">"payment:7f3a"</span>)      <span class="c">// true, from a node that holds a copy</span></pre>
-    </div>
-  </section>
-
-  <section class="row">
+  <section class="row" id="limits">
     <div class="rail"><span class="eyebrow">Limits</span></div>
     <div class="col">
-      <h2>When not to take this</h2>
+      <h2>Where it loses, measured</h2>
       <ul class="limits">
-        <li><b>One node, and the set fits in RAM.</b> Redis is simpler, has a decade in production and an ecosystem, is 10–20% faster on one server, and uses four times less memory than the in-memory engine. Take it.</li>
-        <li><b>False positives are acceptable and you never delete.</b> A Bloom filter costs 1.2 bytes per key against the on-disk engine's 3.0.</li>
-        <li><b>You need scans, listings or queries.</b> There are none, by construction, and that will not change.</li>
-        <li><b>You need the on-disk engine to be mature.</b> It exists and passes the same test suite, but it is younger than the in-memory one and compaction is crude.</li>
-        <li><b>Zero hours in production.</b> One author, two young client libraries, no TLS between nodes.</li>
+        <li><b>8-bit vectors cost recall.</b> Recall@10 is 0.97–0.99 at DOP's size, where an exact scan gives 1.000. At ×10 the vector index gives 0.964.</li>
+        <li><b>At ×100, a Qdrant server is faster on hybrid and full text.</b> Hybrid takes 1.42 ms against 588 µs (2.4× slower) and full text 461 µs against 380 µs (1.2× slower).</li>
+        <li><b>Memory at ×100.</b> It uses 348 MB, where SQLite uses 12 MB: the records and the full-text index live in RAM. The vectors are only 27 MB of that.</li>
+        <li><b>Cold open.</b> SQLite opens faster: 6.7 ms against 10.7 ms at DOP's size, and 28 ms against 368 ms at ×100, because KurwaDB loads its whole index.</li>
+        <li><b>One process per directory.</b> Several processes cannot share one store the way they can share an SQLite file.</li>
+        <li><b>Not measured yet:</b> concurrent clients, updates and deletes under load, crash recovery against the other engines.</li>
+        <li><b>Not built for</b> analytics, general-purpose OLTP or billions of vectors. There is no model call inside the engine besides the static embedding model.</li>
       </ul>
     </div>
   </section>
 
-  <section class="row">
+  <section class="row" id="features">
+    <div class="rail"><span class="eyebrow">Features</span></div>
+    <div class="col">
+      <h2>What you would otherwise build yourself</h2>
+      <p>An agent that spends money and acts on real systems needs more than retrieval. This is what each engine offers out
+        of the box, from the same report.</p>
+      <div class="scroll">
+        <table class="feat">
+          <thead><tr><th scope="col"></th><th scope="col" class="ours">KurwaDB</th><th scope="col">SQLite + sqlite-vec</th><th scope="col">LanceDB</th><th scope="col">Chroma</th><th scope="col">Qdrant</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Fail-closed budget counter</th><td class="ours"><span class="yes">Built in:</span> <code>counterAdd</code> with <code>limit</code>, one fdatasync</td><td><span class="part">By hand:</span> a guarded <code>UPDATE</code> in a transaction</td><td><span class="no">No</span> durable single step (no fsync seen)</td><td><span class="no">No:</span> read, compare and upsert in the app</td><td><span class="no">No</span> compare-and-set</td></tr>
+            <tr><th scope="row">Hash-chained log + verify</th><td class="ours"><span class="yes">Built in:</span> chains, <code>chainVerify</code>, signed checkpoints</td><td><span class="part">By hand:</span> a table, hashes and triggers</td><td><span class="part">By hand;</span> table versions are not hash-linked</td><td><span class="no">No</span></td><td><span class="no">No</span></td></tr>
+            <tr><th scope="row">TTL / expiry</th><td class="ours"><span class="yes">Built in:</span> per record, per schema, TTL cache</td><td><span class="part">By hand:</span> a column and a delete job</td><td><span class="no">No</span></td><td><span class="no">No</span></td><td><span class="no">No</span> point TTL</td></tr>
+            <tr><th scope="row">Multi-operation transactions</th><td class="ours"><span class="yes">Built in:</span> puts, deletes, counters and chain rows, with conditions</td><td><span class="yes">Yes</span> (ACID)</td><td><span class="no">No</span> multi-table transaction</td><td><span class="no">No</span></td><td><span class="no">No</span></td></tr>
+            <tr><th scope="row">Unique keys, sequences</th><td class="ours"><span class="yes">Built in</span></td><td><span class="yes">Yes</span></td><td><span class="no">No</span></td><td><span class="part">Ids only</span></td><td><span class="part">Ids only</span></td></tr>
+            <tr><th scope="row">Ranked full text</th><td class="ours"><span class="yes">BM25</span>, own analyzer or FTS5's terms</td><td><span class="yes">FTS5</span> (BM25)</td><td><span class="yes">FTS index</span> (BM25)</td><td><span class="no">No</span> (local filter only)</td><td><span class="yes">BM25</span> as sparse vectors</td></tr>
+            <tr><th scope="row">Hybrid in the engine</th><td class="ours"><span class="yes">Yes:</span> RRF, filter first</td><td><span class="part">In the app</span></td><td><span class="yes">Yes</span> (rerankers)</td><td><span class="no">No</span> (local)</td><td><span class="yes">Yes</span> (prefetch + RRF)</td></tr>
+            <tr><th scope="row">Built-in embedding</th><td class="ours"><span class="yes">Yes:</span> static model in the process</td><td><span class="no">No</span></td><td><span class="part">Registry:</span> pick a provider</td><td><span class="yes">Yes:</span> default ONNX model</td><td><span class="part">FastEmbed</span> in the client</td></tr>
+            <tr><th scope="row">Durable before the answer</th><td class="ours"><span class="yes">Yes:</span> 1 fdatasync</td><td><span class="yes">Yes:</span> 1 fsync (WAL)</td><td><span class="no">No fsync seen</span></td><td><span class="yes">Yes:</span> 8 fsyncs</td><td><span class="yes">Yes:</span> 1 msync of the WAL</td></tr>
+            <tr><th scope="row">Replicas / cluster</th><td class="ours"><span class="part">Designed</span> (Raft, ADR 0016), not built</td><td><span class="no">No</span></td><td><span class="part">Enterprise product</span></td><td><span class="yes">Distributed deployment</span></td><td><span class="yes">Yes</span> (Raft, shards)</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="legend">Durability is what strace saw during the benchmark, not a crash test.</p>
+    </div>
+  </section>
+
+  <section class="row" id="production">
+    <div class="rail"><span class="eyebrow">In production</span></div>
+    <div class="col">
+      <h2>Running inside DOP Operator</h2>
+      <p>KurwaDB's first user is <a href="https://hypersurgery.dev/dop/">DOP Operator</a>, an AI DevOps engineer. Its store runs
+        in the operator's process in dual-write mode beside SQLite. Every change is written to both, and reads are compared
+        side by side, so any difference would show on the operator's Health page. These figures were read from that page on
+        2026-12-26.</p>
+      <div class="tiles four">
+        <div class="tile ok"><b>99 339</b><span>reads compared with SQLite since 2026-12-22</span></div>
+        <div class="tile ok"><b>0</b><span>differences, 0 store errors</span></div>
+        <div class="tile ok"><b>1.000</b><span>search recall@10 against SQLite over 312 scored queries</span></div>
+        <div class="tile"><b>21.8 MB</b><span>memory added when the store opens</span></div>
+        <div class="tile"><b>8 µs</b><span>p50 of a record read (p99 2.3 ms)</span></div>
+        <div class="tile"><b>38 µs</b><span>p50 of an audit append (p99 145 µs)</span></div>
+        <div class="tile"><b>73 µs</b><span>p50 of a search (p99 408 µs)</span></div>
+        <div class="tile"><b>15 045</b><span>rows in hash-chained audit streams</span></div>
+      </div>
+      <p class="actions"><a class="btn" href="dashboard.html">Open the dashboard</a></p>
+    </div>
+  </section>
+
+  <section class="row" id="next">
+    <div class="rail"><span class="eyebrow">Next</span></div>
+    <div class="col">
+      <h2>Proposed, with design records in the repository</h2>
+      <ul class="limits next">
+        <li><b>Context pack</b> (ADR 0006): question, scope and budget in, cited, deduplicated and diverse context out.</li>
+        <li><b>Semantic answer cache</b> (ADR 0007), invalidated when a record the answer depended on changes.</li>
+        <li><b>Episodic task memory</b> (ADR 0008): one redacted episode per finished task, retrievable as "similar past tasks".</li>
+        <li><b>Distributed mode for Kubernetes</b> (ADR 0016): a Raft-replicated log on a StatefulSet of 3, with the same API as the embedded engine.</li>
+        <li><b>Access policies and atomic operations</b> (ADR 0019): record-level rules, deny by default, and a fixed set of atomic operations such as debit, claim and compare-and-set.</li>
+      </ul>
+      <p class="small"><a href="https://github.com/aivandrago/kurwadb/blob/main/docs/adr/README.md">All design records</a> ·
+        <a href="https://github.com/aivandrago/kurwadb/blob/main/docs/POSITIONING.md">What it is and is not</a></p>
+    </div>
+  </section>
+
+  <section class="row" id="start">
     <div class="rail"><span class="eyebrow">Start</span></div>
     <div class="col">
-      <h2>Three nodes on your laptop</h2>
+      <h2>Build it and run the tests</h2>
+      <p>You need Rust (stable) and Node.js 22 or newer.</p>
 <pre>git clone https://github.com/aivandrago/kurwadb
-<span class="k">cd</span> kurwadb && mix deps.get
-scripts/cluster.sh                 <span class="c"># 4040, 4041, 4042</span>
+cd kurwadb
+cargo build --workspace --release
+cargo test  --workspace --release                       <span class="c"># unit, property and crash-recovery tests</span>
+cp target/release/libkurwa_node.so target/kurwa.node    <span class="c"># macOS: libkurwa_node.dylib</span>
+KURWA_ADDON=$PWD/target/kurwa.node node --test bindings/node/test/*.test.js
 
-curl -X PUT localhost:4040/k/order:1029
-curl -i   localhost:4041/k/order:1029   <span class="c"># 200 — read from a different node</span></pre>
+<span class="c"># embedding tests need a model2vec model directory, e.g. potion-base-8M</span>
+KURWA_MODEL=/path/to/potion-base-8M cargo test --workspace --release</pre>
+      <p class="small">Then look into a store with the read-only <a href="https://github.com/aivandrago/kurwadb/blob/main/cli/README.md"><code>kurwa</code> CLI</a>.
+        Every number on this site comes from a script in <a href="https://github.com/aivandrago/kurwadb/tree/main/bench"><code>bench/</code></a>.</p>
     </div>
   </section>
 
   <footer>
+    <span class="foot-brand"><img src="favicon.svg" alt="" width="22" height="22"> kurwadb</span>
     <span>Apache-2.0</span>
-    <span>397 tests, plus 21 against three real nodes, on both engines</span>
-    <span><a href="article.html">The write-up</a></span>
-    <span class="polish">bóbr, kurwa</span>
     <span><a href="https://github.com/aivandrago/kurwadb">github.com/aivandrago/kurwadb</a></span>
+    <span><a href="https://github.com/aivandrago/kurwadb/blob/main/docs/BENCHMARKS-compare.md">Benchmarks</a></span>
+    <span><a href="https://github.com/aivandrago/kurwadb/blob/main/docs/POSITIONING.md">Positioning</a></span>
+    <span><a href="https://github.com/aivandrago/kurwadb/blob/main/SECURITY.md">Security</a></span>
+    <span>Runs inside <a href="https://hypersurgery.dev/dop/">DOP Operator</a></span>
   </footer>
 
 </div>
-
-<script>
-(function () {
-  "use strict";
-  var SVG = "http://www.w3.org/2000/svg";
-  var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-  /* ---------------------------------------------------------------- ring */
-  var CX = 160, CY = 160, R = 120;
-  var NODES = [{ id: "A", angle: -90 }, { id: "B", angle: 30 }, { id: "C", angle: 150 }];
-
-  function point(angle, radius) {
-    var a = (angle * Math.PI) / 180;
-    return [CX + radius * Math.cos(a), CY + radius * Math.sin(a)];
-  }
-
-  function el(name, attrs) {
-    var node = document.createElementNS(SVG, name);
-    for (var k in attrs) node.setAttribute(k, attrs[k]);
-    return node;
-  }
-
-  var vnodeLayer = document.getElementById("ring-vnodes");
-  var keyLayer = document.getElementById("ring-keys");
-
-  if (vnodeLayer) {
-    // vnodes: the ring positions each node is hashed onto
-    NODES.forEach(function (n, i) {
-      for (var v = 0; v < 14; v++) {
-        var a = n.angle + v * 25.7 + i * 8.3;
-        var p = point(a, R);
-        vnodeLayer.appendChild(el("circle", { class: "ring-vnode", cx: p[0], cy: p[1], r: 1.7 }));
-      }
-    });
-
-    var dropKey = function (angle) {
-      var kp = point(angle, R);
-      var g = el("g", { class: "key-group" });
-      g.appendChild(el("circle", { class: "key-halo", cx: kp[0], cy: kp[1], r: 4 }));
-
-      // every node owns this key: three links, drawn outward from where it landed
-      NODES.forEach(function (n) {
-        var np = point(n.angle, R);
-        var line = el("path", { class: "key-link", d: "M " + kp[0] + " " + kp[1] + " Q " + CX + " " + CY + " " + np[0] + " " + np[1] });
-        var len = Math.hypot(kp[0] - CX, kp[1] - CY) + Math.hypot(np[0] - CX, np[1] - CY);
-        line.style.setProperty("--len", len.toFixed(0));
-        g.appendChild(line);
-      });
-
-      g.appendChild(el("circle", { class: "key-dot", cx: kp[0], cy: kp[1], r: 4 }));
-      keyLayer.appendChild(g);
-      window.setTimeout(function () { if (g.parentNode) g.parentNode.removeChild(g); }, 2900);
-    };
-
-    // The markup ships with one key already on the ring so the page reads before
-    // any script runs; from here the loop replaces it.
-    if (!reduced) {
-      var seed = document.getElementById("ring-seed");
-      if (seed && seed.parentNode) seed.parentNode.removeChild(seed);
-      dropKey(100);
-      window.setInterval(function () { dropKey(Math.random() * 360); }, 2400);
-    }
-  }
-
-  /* ----------------------------------------------------------- simulator */
-  var START = 24;
-  var state, timer, draining;
-
-  var nodesEl = document.getElementById("sim-nodes");
-  var verdictEl = document.getElementById("sim-verdict");
-  var writeBtn = document.getElementById("sim-write");
-  var toggleBtn = document.getElementById("sim-toggle");
-  var resetBtn = document.getElementById("sim-reset");
-
-  function reset() {
-    state = NODES.map(function (n) { return { id: n.id, up: true, keys: START, hints: 0 }; });
-    render();
-  }
-
-  function write() {
-    state.forEach(function (n) { n.up ? (n.keys += 1) : (n.hints += 1); });
-    render();
-  }
-
-  function drain() {
-    var moved = false;
-    state.forEach(function (n) {
-      if (n.up && n.hints > 0) {
-        var chunk = Math.min(n.hints, 3);
-        n.hints -= chunk;
-        n.keys += chunk;
-        moved = true;
-      }
-    });
-    if (moved) render();
-  }
-
-  function toggleNode(id) {
-    var n = state.filter(function (x) { return x.id === id; })[0];
-    n.up = !n.up;
-    render();
-  }
-
-  function render() {
-    var up = state.filter(function (n) { return n.up; }).length;
-    var max = Math.max.apply(null, state.map(function (n) { return n.keys; }).concat([1]));
-
-    nodesEl.innerHTML = "";
-    state.forEach(function (n) {
-      var b = document.createElement("button");
-      b.type = "button";
-      b.className = "node-btn";
-      b.setAttribute("data-up", String(n.up));
-      b.setAttribute("aria-pressed", String(!n.up));
-      b.innerHTML =
-        '<div class="node-name">node ' + n.id + '</div>' +
-        '<div class="node-state">' + (n.up ? "reachable" : "unreachable") + "</div>" +
-        '<div class="bar"><i style="width:' + Math.round((n.keys / max) * 100) + '%"></i></div>' +
-        '<div class="stat"><span>keys held</span><span>' + n.keys + "</span></div>" +
-        '<div class="stat' + (n.hints ? " hinted" : "") + '"><span>hints waiting</span><span>' + n.hints + "</span></div>";
-      b.addEventListener("click", function () { toggleNode(n.id); });
-      nodesEl.appendChild(b);
-    });
-
-    var pending = state.reduce(function (sum, n) { return sum + n.hints; }, 0);
-
-    if (up === 0) {
-      verdictEl.className = "verdict bad";
-      verdictEl.textContent = "{:error, :no_replicas_reachable} — nothing to write to";
-    } else if (up === 1) {
-      verdictEl.className = "verdict warn";
-      verdictEl.textContent = ":ok — w lowered to 1: serving, at reduced durability";
-    } else {
-      verdictEl.className = "verdict ok";
-      verdictEl.textContent = ":ok — " + up + " of 3 replicas took the write" +
-        (pending ? "  ·  " + pending + " hints kept for the rest" : "");
-    }
-  }
-
-  function start() {
-    if (reduced || timer) return;
-    timer = window.setInterval(write, 900);
-    draining = window.setInterval(drain, 420);
-    toggleBtn.textContent = "Pause";
-  }
-
-  function stop() {
-    window.clearInterval(timer);
-    window.clearInterval(draining);
-    timer = null;
-    draining = null;
-    toggleBtn.textContent = "Resume";
-  }
-
-  if (nodesEl) {
-    reset();
-    writeBtn.addEventListener("click", function () { write(); drain(); });
-    resetBtn.addEventListener("click", function () { reset(); });
-    toggleBtn.addEventListener("click", function () { timer ? stop() : start(); });
-
-    if (reduced) {
-      toggleBtn.textContent = "Resume";
-      document.getElementById("sim-note").textContent =
-        "A simulation of the behaviour the cluster tests assert, not a live cluster. Motion is off, so step it with “Write a key”.";
-    } else {
-      start();
-    }
-  }
-})();
-</script>
-<script>
-(function () {
-  "use strict";
-  var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  var SVG = "http://www.w3.org/2000/svg";
-
-  function onceVisible(el, fn, margin) {
-    if (!("IntersectionObserver" in window)) { fn(); return; }
-    var io = new IntersectionObserver(function (entries) {
-      entries.forEach(function (e) { if (e.isIntersecting) { io.disconnect(); fn(); } });
-    }, { rootMargin: margin || "0px 0px -12% 0px" });
-    io.observe(el);
-  }
-
-  /* ------------------------------------------------------------ reveal */
-  if (!reduced) {
-    document.querySelectorAll("section.row").forEach(function (row) {
-      row.classList.add("reveal");
-      onceVisible(row, function () { row.classList.add("in"); }, "0px 0px -8% 0px");
-    });
-  }
-
-  /* -------------------------------------------------------------- bars */
-  document.querySelectorAll("[data-bars]").forEach(function (bars) {
-    if (reduced) { bars.classList.add("in"); return; }
-    onceVisible(bars, function () { bars.classList.add("in"); });
-  });
-
-  /* ------------------------------------------------------------ counts */
-  function show(n, unit) {
-    var s = Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, " ");
-    return s + (unit || "");
-  }
-  document.querySelectorAll("[data-count]").forEach(function (el) {
-    var target = Number(el.getAttribute("data-count"));
-    var unit = el.getAttribute("data-unit");
-    if (reduced) return;
-    el.textContent = show(0, unit);
-    onceVisible(el, function () {
-      var t0 = performance.now(), d = 1400;
-      (function step(now) {
-        var k = Math.min(1, (now - t0) / d);
-        var e = 1 - Math.pow(1 - k, 3);
-        el.textContent = show(target * e, unit);
-        if (k < 1) requestAnimationFrame(step);
-      })(t0);
-    });
-  });
-
-  /* ----------------------------------------------------------- fan-out */
-  var svg = document.getElementById("fanout");
-  if (!svg) return;
-  var layer = document.getElementById("fo-msgs");
-  var paths = { cl: document.getElementById("fo-cl"), ab: document.getElementById("fo-ab"), ac: document.getElementById("fo-ac") };
-  var allBtn = document.getElementById("fo-all"), rBtn = document.getElementById("fo-r");
-  var countEl = document.getElementById("fo-count"), rateEl = document.getElementById("fo-rate");
-  var cSub = document.getElementById("fo-c-sub");
-  var mode = "r", visible = false, timer = null;
-
-  function setMode(m) {
-    mode = m;
-    allBtn.setAttribute("aria-pressed", String(m === "all"));
-    rBtn.setAttribute("aria-pressed", String(m === "r"));
-    countEl.textContent = m === "all" ? "2" : "1";
-    rateEl.textContent = m === "all" ? "63 900" : "98 600";
-    paths.ac.classList.toggle("idle", m === "r");
-    cSub.textContent = m === "r" ? "not asked" : "replica";
-  }
-  allBtn.addEventListener("click", function () { setMode("all"); });
-  rBtn.addEventListener("click", function () { setMode("r"); });
-  setMode("r");
-
-  // a dot that travels a path, forwards or back, then calls done
-  function travel(path, cls, back, ms, done) {
-    var dot = document.createElementNS(SVG, "circle");
-    dot.setAttribute("r", "6");
-    dot.setAttribute("class", "fo-msg " + cls);
-    layer.appendChild(dot);
-    var len = path.getTotalLength(), t0 = performance.now();
-    (function step(now) {
-      var k = Math.min(1, (now - t0) / ms);
-      var e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
-      var p = path.getPointAtLength((back ? 1 - e : e) * len);
-      dot.setAttribute("cx", p.x); dot.setAttribute("cy", p.y);
-      if (k < 1) requestAnimationFrame(step);
-      else { layer.removeChild(dot); if (done) done(); }
-    })(t0);
-  }
-
-  function read() {
-    var asked = mode === "all" ? [paths.ab, paths.ac] : [paths.ab];
-    travel(paths.cl, "client", false, 420, function () {
-      var left = asked.length;
-      asked.forEach(function (p) {
-        travel(p, "ask", false, 520, function () {
-          travel(p, "reply", true, 520, function () {
-            if (--left === 0) travel(paths.cl, "reply", true, 420);
-          });
-        });
-      });
-    });
-  }
-
-  function run() {
-    if (timer || reduced) return;
-    read();
-    timer = setInterval(function () { if (visible && !document.hidden) read(); }, 1100);
-  }
-
-  if ("IntersectionObserver" in window) {
-    new IntersectionObserver(function (es) {
-      es.forEach(function (e) { visible = e.isIntersecting; if (visible) run(); });
-    }).observe(svg);
-  } else { visible = true; run(); }
-})();
-</script>
 </body>
 </html>
