@@ -23,7 +23,7 @@ futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
-sha2 = "0.10"
+sha2 = "0.11"
 crc32fast = "1"
 libc = "0.2"
 # mutual TLS (ADR 0016 §5.2): rustls with ring, certificates made by `kurwa-server certs`

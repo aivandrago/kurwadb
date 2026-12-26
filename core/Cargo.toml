@@ -12,7 +12,7 @@ default = ["embed"]
 embed = ["dep:serde_json", "dep:unicode-normalization"]
 
 [dependencies]
-sha2 = "0.10"
+sha2 = "0.11"
 crc32fast = "1"
 libc = "0.2"
 rust-stemmers = "1"
