@@ -20,6 +20,7 @@ pub mod enc;
 pub mod hnsw;
 pub mod keyset;
 pub mod log;
+pub mod pack;
 pub mod readonly;
 pub mod schema;
 pub mod sealed;
@@ -27,6 +28,7 @@ pub mod text;
 pub mod txn;
 pub mod vector;
 
+pub use pack::{Class, Pack, PackItem, PackMust, PackQuery, PackSource, Why};
 pub use schema::{Index, Ring, Schema, Unique};
 pub use txn::{Cond, FailKind, TxnFail, TxnId, TxnOp, TxnOut, TxnResult};
 
@@ -228,6 +230,10 @@ pub enum Durability {
     Group(u64),
     /// No fsync for records and cache (tests, rebuildable data). Counters and chains still sync.
     Never,
+    /// No fsync at all, counters and chains included: a replica of a cluster (ADR 0016), whose writes are durable in
+    /// the replicated log before they are applied here; after a crash the replica is rebuilt from its last snapshot
+    /// and that log, never from what this directory holds.
+    Replicated,
 }
 
 #[derive(Clone, Debug)]
@@ -728,6 +734,15 @@ struct BodySeg {
 }
 
 impl BodySeg {
+    /// Drop the mapped pages from the process (a compaction that copied every body leaves the old segment
+    /// resident otherwise; the pages stay in the page cache and fault in again on the next read).
+    fn release(&self) {
+        // Safety: the whole mapping; MADV_DONTNEED on a read-only file mapping only drops pages from this process.
+        unsafe {
+            libc::madvise(self.map.as_ptr() as *mut libc::c_void, self.map.len(), libc::MADV_DONTNEED);
+        }
+    }
+
     fn get(&self, off: u64, len: u32) -> &[u8] {
         self.map.get(off as usize..off as usize + len as usize).unwrap_or(&[])
     }
@@ -1044,6 +1059,7 @@ impl Inner {
         crash_point(1);
         let has_rows = ops.iter().any(|o| matches!(o, Op::ChainRow { .. }));
         let sync_now = durable || has_rows || self.opts.durability == Durability::Always;
+        let sync_now = sync_now && self.opts.durability != Durability::Replicated;
         if sync_now {
             if let Err(e) = wal.sync() {
                 // the frame may or may not be on disk: the caller is told it failed and nothing more is written
@@ -1080,8 +1096,20 @@ impl Inner {
     }
 
     /// The whole state: cache and counters as operations, each collection with its records and its saved indexes
-    /// (so opening does not tokenize or embed again).
-    fn snapshot(&self, gen: u64, now: i64) -> Snap {
+    /// (so opening does not tokenize or embed again). Written as it is encoded: `seg_out` gets the body segment
+    /// (stores with a `cold_bodies` collection; written whole before the snapshot, whose header names its length and
+    /// checksum) and `out` the snapshot, both in steps of about a MiB, so a compaction holds the state, not a second
+    /// copy of it in memory. Returns where each cold body is in the segment.
+    fn snapshot_to(&self, gen: u64, now: i64, out: &mut dyn std::io::Write, seg_out: &mut dyn FnMut() -> Result<Box<dyn std::io::Write>, Error>) -> Result<SnapLayout, Error> {
+        const STEP: usize = 1 << 20;
+        let wr = |o: &mut dyn std::io::Write, w: &mut W, h: &mut crc32fast::Hasher, force: bool| -> Result<(), Error> {
+            if force || w.0.len() >= STEP {
+                h.update(&w.0);
+                o.write_all(&w.0).map_err(|e| Error::Io(e.to_string()))?;
+                w.0.clear();
+            }
+            Ok(())
+        };
         let mut ops = Vec::new();
         for (k, (v, exp)) in &self.cache {
             if *exp == 0 || *exp > now {
@@ -1116,11 +1144,18 @@ impl Inner {
         let v3 = self.v3 || v5;
         // a store with a `cold_bodies` collection writes `KWS4`: their bodies go to the segment of this generation
         let v4 = v3 && self.schemas.values().any(|s| s.cold_bodies);
-        let mut seg = W::default();
         let mut locs = Vec::new();
+        let mut seg_len_crc = None;
         if v4 {
+            let mut so = seg_out()?;
+            let mut seg = W::default();
+            let mut h = crc32fast::Hasher::new();
+            let mut len = 0u64;
             seg.raw(SEG_MAGIC).u64(gen);
-            for (name, c) in &self.colls {
+            let mut names: Vec<&String> = self.colls.keys().collect();
+            names.sort();
+            for name in names {
+                let c = &self.colls[name];
                 if !self.schemas.get(name).is_some_and(|s| s.cold_bodies) {
                     continue;
                 }
@@ -1129,13 +1164,28 @@ impl Inner {
                 let mut l = Vec::with_capacity(ids.len());
                 for id in ids {
                     let b = self.body_bytes(c, &c.docs[id]);
-                    l.push((*id, seg.0.len() as u64, b.len() as u32));
+                    l.push((*id, len + seg.0.len() as u64, b.len() as u32));
                     seg.raw(b);
+                    if seg.0.len() >= STEP {
+                        len += seg.0.len() as u64;
+                        wr(&mut *so, &mut seg, &mut h, true)?;
+                        if let Some(old) = &self.seg {
+                            old.release();
+                        }
+                    }
                 }
                 locs.push((name.clone(), l));
             }
+            len += seg.0.len() as u64;
+            wr(&mut *so, &mut seg, &mut h, true)?;
+            so.flush().map_err(|e| Error::Io(e.to_string()))?;
+            if let Some(old) = &self.seg {
+                old.release();
+            }
+            seg_len_crc = Some((len, h.finalize()));
         }
         let cold: HashMap<&str, HashMap<u64, (u64, u32)>> = locs.iter().map(|(n, l)| (n.as_str(), l.iter().map(|(i, o, n)| (*i, (*o, *n))).collect())).collect();
+        let mut h = crc32fast::Hasher::new();
         let mut w = W::default();
         w.raw(if v5 { SNAP_MAGIC_V5 } else if v4 { SNAP_MAGIC_V4 } else if v3 { SNAP_MAGIC_V3 } else { SNAP_MAGIC }).u64(gen);
         if v3 {
@@ -1144,10 +1194,11 @@ impl Inner {
         if v5 {
             w.u32(v4 as u32 | 2);
         }
-        if v4 {
-            w.u64(seg.0.len() as u64).u32(crc32fast::hash(&seg.0));
+        if let Some((len, crc)) = seg_len_crc {
+            w.u64(len).u32(crc);
         }
         w.bytes(&encode_ops(&ops));
+        drop(ops);
         let mut names: Vec<&String> = self.colls.keys().collect();
         names.sort();
         w.uv(names.len() as u64);
@@ -1184,19 +1235,28 @@ impl Inner {
                 for (wt, t) in &d.text {
                     w.f32(*wt).str(t);
                 }
+                wr(&mut *out, &mut w, &mut h, false)?;
             }
             c.fts.encode(&mut w);
+            wr(&mut *out, &mut w, &mut h, false)?;
             c.vec.encode(&mut w);
             if v5 {
                 c.vec.encode_graph(&mut w);
             }
+            wr(&mut *out, &mut w, &mut h, false)?;
         }
-        let crc = crc32fast::hash(&w.0);
-        w.raw(&crc.to_le_bytes());
-        Snap { bytes: w.0, seg: v4.then_some(seg.0), locs }
+        wr(&mut *out, &mut w, &mut h, true)?;
+        out.write_all(&h.finalize().to_le_bytes()).map_err(|e| Error::Io(e.to_string()))?;
+        Ok(SnapLayout { seg: seg_len_crc, locs })
     }
 
     fn load_snapshot(&mut self, b: &[u8], path: &Path) -> Result<(), Error> {
+        self.load_snapshot_with(b, path, &mut |_| {})
+    }
+
+    /// Load a snapshot; `done(n)` is told that the first `n` bytes of `b` are read and not needed again (a mapped
+    /// file drops them from the process, ADR 0016 §13: a reopen holds the decoded state, not the file as well).
+    fn load_snapshot_with(&mut self, b: &[u8], path: &Path, done: &mut dyn FnMut(usize)) -> Result<(), Error> {
         let v5 = b.len() >= 16 && &b[0..4] == SNAP_MAGIC_V5;
         let mut v4 = b.len() >= 16 && &b[0..4] == SNAP_MAGIC_V4;
         let v3 = v5 || v4 || (b.len() >= 16 && &b[0..4] == SNAP_MAGIC_V3);
@@ -1204,7 +1264,14 @@ impl Inner {
             return Err(Error::Corrupt(format!("{}: not a snapshot of this version", path.display())));
         }
         let (body, crc) = b.split_at(b.len() - 4);
-        if crc32fast::hash(body) != u32::from_le_bytes(crc.try_into().unwrap()) {
+        let mut h = crc32fast::Hasher::new();
+        for (i, part) in body.chunks(SNAP_STEP).enumerate() {
+            h.update(part);
+            done(i * SNAP_STEP + part.len());
+        }
+        // the decode reads the file again from the start
+        done(0);
+        if h.finalize() != u32::from_le_bytes(crc.try_into().unwrap()) {
             return Err(Error::Corrupt(format!("{}: checksum does not match", path.display())));
         }
         let mut r = R::new(&body[4..]);
@@ -1273,12 +1340,15 @@ impl Inner {
                     }
                 }
                 c.docs.insert(id, Doc { id, body, fields, text, version, expires_at });
+                done(4 + r.pos);
             }
             c.fts = text::Index::decode(&mut r)?;
+            done(4 + r.pos);
             c.vec = vector::Flat::decode(&mut r)?;
             if v5 {
                 c.vec.decode_graph(&mut r)?;
             }
+            done(4 + r.pos);
             self.colls.insert(name, c);
         }
         if !r.done() {
@@ -1294,27 +1364,44 @@ impl Inner {
         let now = now_ms();
         self.purge_expired(now);
         let gen = self.gen + 1;
-        let Snap { bytes: snap, seg, locs } = self.snapshot(gen, now);
         let res = (|| {
             // the body segment and the new log first, then the snapshot that names them: a crash in between leaves
             // the old pair valid (the new files are leftovers, removed at the next open)
-            let seg = match &seg {
-                Some(b) => {
-                    let p = self.dir.join(seg_name(gen));
-                    log::write_atomic(&p, b)?;
-                    Some(open_seg(&p, gen, b.len() as u64, crc32fast::hash(b))?)
+            let seg_path = self.dir.join(seg_name(gen));
+            let seg_tmp = seg_path.with_extension("tmp");
+            let snap_path = self.dir.join("snapshot");
+            let snap_tmp = snap_path.with_extension("tmp");
+            let mut seg_file: Option<std::fs::File> = None;
+            let f = std::fs::File::create(&snap_tmp).map_err(|e| Error::io(&snap_tmp, e))?;
+            let mut out = std::io::BufWriter::with_capacity(1 << 20, f);
+            let layout = self.snapshot_to(gen, now, &mut out, &mut || {
+                let f = std::fs::File::create(&seg_tmp).map_err(|e| Error::io(&seg_tmp, e))?;
+                seg_file = Some(f.try_clone().map_err(|e| Error::io(&seg_tmp, e))?);
+                Ok(Box::new(std::io::BufWriter::with_capacity(1 << 20, f)))
+            })?;
+            let seg = match (layout.seg, seg_file) {
+                (Some((len, crc)), Some(sf)) => {
+                    sf.sync_all().map_err(|e| Error::io(&seg_tmp, e))?;
+                    drop(sf);
+                    std::fs::rename(&seg_tmp, &seg_path).map_err(|e| Error::io(&seg_path, e))?;
+                    log::sync_dir(&self.dir)?;
+                    Some(open_seg(&seg_path, gen, len, crc)?)
                 }
-                None => None,
+                _ => None,
             };
             let new_wal = self.dir.join(wal_name(gen));
             let _ = std::fs::remove_file(&new_wal);
             let (l, _) = log::Log::open(&new_wal, |_, _| Ok(()))?;
             log::sync_dir(&self.dir)?;
-            log::write_atomic(&self.dir.join("snapshot"), &snap)?;
-            Ok::<_, Error>((l, seg))
+            let f = out.into_inner().map_err(|e| Error::io(&snap_tmp, e.into_error()))?;
+            f.sync_all().map_err(|e| Error::io(&snap_tmp, e))?;
+            drop(f);
+            std::fs::rename(&snap_tmp, &snap_path).map_err(|e| Error::io(&snap_path, e))?;
+            log::sync_dir(&self.dir)?;
+            Ok::<_, Error>((l, seg, layout.locs))
         })();
         match res {
-            Ok((l, new_seg)) => {
+            Ok((l, new_seg, locs)) => {
                 let old = self.dir.join(wal_name(self.gen));
                 let old_seg = self.dir.join(seg_name(self.gen));
                 self.wal = Some(l);
@@ -1336,7 +1423,6 @@ impl Inner {
                     }
                 }
                 self.cold_ram = 0;
-                drop(seg);
                 // expired entries are gone from the snapshot: drop them from memory too
                 self.cache.retain(|_, (_, exp)| *exp == 0 || *exp > now);
                 self.counters.retain(|_, c| c.expires_at == 0 || c.expires_at > now);
@@ -1344,7 +1430,6 @@ impl Inner {
                     s.m.shrink_to_fit();
                 }
                 self.atoms.sweep();
-                drop(snap);
                 trim();
                 Ok(())
             }
@@ -1365,7 +1450,8 @@ impl Inner {
             if self.read_only {
                 return Err(Error::Invalid(format!("no chain \"{name}\"")));
             }
-            let (c, cut) = chain::Chain::open(&self.dir.join(format!("chain-{name}.log")))?;
+            let (mut c, cut) = chain::Chain::open(&self.dir.join(format!("chain-{name}.log")))?;
+            c.sync = self.opts.durability != Durability::Replicated;
             self.recovered_cut += cut;
             self.chains.insert(name.to_string(), c);
         }
@@ -1502,13 +1588,56 @@ const SNAP_MAGIC_V4: &[u8; 4] = b"KWS4";
 /// after its vectors: a store with a collection past the vector-graph line (ADR 0020). An older build refuses it.
 const SNAP_MAGIC_V5: &[u8; 4] = b"KWS5";
 
-/// A snapshot made by `Inner::snapshot`: its bytes, the body segment (with `cold_bodies` collections) and where each
-/// body is in it.
-struct Snap {
-    bytes: Vec<u8>,
-    seg: Option<Vec<u8>>,
+/// What `Inner::snapshot_to` wrote besides the snapshot: the body segment's length and CRC (with `cold_bodies`
+/// collections) and where each body is in it.
+struct SnapLayout {
+    seg: Option<(u64, u32)>,
     locs: Vec<(String, Vec<(u64, u64, u32)>)>,
 }
+/// A snapshot is checked and read in steps of this size; the steps behind are released.
+const SNAP_STEP: usize = 8 << 20;
+
+/// A snapshot file mapped for one front-to-back read at open: the pages read are released from the process as the
+/// read moves on (they stay in the page cache, which the kernel reclaims under a memory limit), so opening a store
+/// costs its decoded state, not the file on top of it.
+struct MappedSnap {
+    map: memmap2::Mmap,
+}
+
+impl MappedSnap {
+    fn open(path: &Path) -> Result<MappedSnap, Error> {
+        let f = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
+        if f.metadata().map_err(|e| Error::io(path, e))?.len() == 0 {
+            return Err(Error::Corrupt(format!("{}: an empty snapshot", path.display())));
+        }
+        // Safety: a snapshot is written to a new file and renamed into place, never written in place or truncated.
+        let map = unsafe { memmap2::Mmap::map(&f) }.map_err(|e| Error::io(path, e))?;
+        let _ = map.advise(memmap2::Advice::Sequential);
+        Ok(MappedSnap { map })
+    }
+
+    /// The first `upto` bytes are read: release the whole pages before it once a step's worth is behind. A read
+    /// that starts again from the front (`upto` 0) starts the count again.
+    fn release(&self, dropped: &mut usize, upto: usize) {
+        if upto == 0 {
+            *dropped = 0;
+            return;
+        }
+        // Safety: sysconf has no preconditions.
+        let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize;
+        let end = upto.min(self.map.len()) / page * page;
+        if end < *dropped + SNAP_STEP {
+            return;
+        }
+        // Safety: the range is inside the mapping and page-aligned; MADV_DONTNEED on a read-only file mapping only
+        // drops the pages from this process (a later read faults them in from the file again).
+        unsafe {
+            libc::madvise(self.map.as_ptr().add(*dropped) as *mut libc::c_void, end - *dropped, libc::MADV_DONTNEED);
+        }
+        *dropped = end;
+    }
+}
+
 /// On close, a log longer than this is folded into a snapshot.
 const CLOSE_COMPACT: u64 = 1 << 20;
 
@@ -1534,8 +1663,31 @@ fn valid_chain_name(n: &str) -> Result<(), Error> {
 
 static FAKE_NOW: AtomicI64 = AtomicI64::new(0);
 
-/// The clock in ms since the epoch (tests set a fake one with `set_clock`).
+thread_local! {
+    static CMD_NOW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with the clock of this thread fixed at `ms`: every expiry, TTL and record time `f`'s store calls compute
+/// comes from `ms`, not from the system clock. A replica of a cluster applies each command at the time the leader
+/// stamped into it (ADR 0016 §3.1), so every replica computes the same state. Nested calls keep the outer time.
+pub fn with_clock<R>(ms: i64, f: impl FnOnce() -> R) -> R {
+    let prev = CMD_NOW.with(|c| c.replace(ms));
+    struct Back(i64);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            CMD_NOW.with(|c| c.set(self.0));
+        }
+    }
+    let _back = Back(prev);
+    f()
+}
+
+/// The clock in ms since the epoch (tests set a fake one with `set_clock`; a cluster replica's apply, `with_clock`).
 pub fn now_ms() -> i64 {
+    let t = CMD_NOW.with(|c| c.get());
+    if t != 0 {
+        return t;
+    }
     let f = FAKE_NOW.load(Ordering::Relaxed);
     if f != 0 {
         return f;
@@ -1611,7 +1763,8 @@ impl Store {
             lock: Some(lock),
             read_only: false,
             lsn: 0,
-            v3: false,
+            // a replica keeps its write sequence (record versions, feed positions) in every snapshot from the first
+            v3: opts.durability == Durability::Replicated,
             seg: None,
             cold_ram: 0,
             atoms: Atoms::default(),
@@ -1620,25 +1773,24 @@ impl Store {
         // snapshot
         let sp = dir.join("snapshot");
         if sp.exists() {
-            let b = std::fs::read(&sp).map_err(|e| Error::io(&sp, e))?;
-            inner.load_snapshot(&b, &sp)?;
+            let m = MappedSnap::open(&sp)?;
+            let mut dropped = 0;
+            inner.load_snapshot_with(&m.map, &sp, &mut |n| m.release(&mut dropped, n))?;
         }
-        // the log of this generation; older ones are leftovers of a compaction
+        // the log of this generation; older ones are leftovers of a compaction. Applied frame by frame as it is read
+        // (not collected first: a long log would be in memory twice).
         let wp = dir.join(wal_name(inner.gen));
-        let mut replay = Vec::new();
-        let (wal, cut) = log::Log::open(&wp, |_, b| {
-            replay.push(decode_ops(b)?);
-            Ok(())
-        })?;
         let mut rows = Vec::new();
-        for ops in replay {
+        let (wal, cut) = log::Log::open(&wp, |_, b| {
+            let ops = decode_ops(b)?;
             for op in &ops {
                 if let Op::ChainRow { stream, row } = op {
                     rows.push((stream.clone(), row.clone()));
                 }
             }
             inner.apply_frame(ops);
-        }
+            Ok(())
+        })?;
         inner.recovered_cut = cut;
         trim();
         inner.wal = Some(wal);
@@ -2194,6 +2346,24 @@ impl Store {
 
     pub fn embed(&self, text: &str) -> Result<Vec<f32>, Error> {
         self.lock().embed_text(text)
+    }
+
+    /// The vector `put` makes for a record with `embed: true` and these text parts (a cluster leader resolves it
+    /// before it proposes the write, so followers need no model to apply it).
+    pub fn embed_parts(&self, parts: &[(f32, String)]) -> Result<Vec<f32>, Error> {
+        self.lock().embed_parts(parts)
+    }
+
+    /// Whether a model is loaded (`load_embedder`).
+    pub fn has_embedder(&self) -> bool {
+        #[cfg(feature = "embed")]
+        {
+            self.lock().embedder.is_some()
+        }
+        #[cfg(not(feature = "embed"))]
+        {
+            false
+        }
     }
 
     /// Give memory back after a bulk load: the model's resident pages, and the heap the allocator holds free.

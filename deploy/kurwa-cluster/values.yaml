@@ -1,0 +1,175 @@
+# kurwa-cluster: values. See README.md next to this file.
+
+image:
+  repository: registry.hypersurgery.dev/public/kurwa-server
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Voters. 3 keeps writing through the loss of one replica, 5 through two. Scaling down needs `member remove`
+# first (README).
+replicas: 3
+
+# The default read mode of calls that name none: linearizable | lease | stale:MS. Counters, leases, sequences and
+# chain reads are linearizable whatever this says.
+read: linearizable
+# Lease reads trust bounded clock drift between nodes: off unless you need the lower read latency.
+leaseReads: false
+
+raft:
+  heartbeatMs: 250
+  electionMs: "1000-2000"
+  snapshotEvery: 10000
+  # ... or after this many bytes of log: a restart applies the log after the last snapshot in one batch, so this
+  # bounds the memory a reopen needs on top of the data (README, sizing).
+  snapshotBytes: 33554432
+  keepAfterSnapshot: 10000
+  writeTimeoutMs: 5000
+
+# Start a new cluster from an embedded store directory or a backup bundle (a path on ordinal 0's volume, e.g.
+# /data/import/store), or from the newest backup under an `s3://bucket/prefix` (or the object named) with
+# `restore.identitySecret` and the storage settings of `backup`; used only while ordinal 0's replica directory is
+# empty (README, "Backups").
+initFrom: ""
+
+# Scheduled backups to S3-compatible object storage (README, "Backups"): one follower takes a consistent snapshot
+# every `everySeconds`, encrypts it with age for the recipients and uploads it as
+# <to>/<cluster id>/<UTC time>-<applied index>.kbk.age. Retention: an object stays when one of `keep` (the newest N),
+# `keepDaily` (the newest of each of the last N UTC days with a backup) or `keepWeekly` (the same per ISO week)
+# keeps it; the rest under that cluster id is deleted. `clusterStatus().lastBackup`
+# and the metrics kurwa_cluster_backup_last_* show the last one.
+backup:
+  to: ""                 # s3://bucket/prefix; empty: no backups
+  endpoint: ""           # https://host[:port] or http://…; empty: AWS S3 in `region`
+  region: us-east-1
+  pathStyle: false       # endpoint/bucket/key (MinIO and most others) instead of bucket.endpoint/key
+  everySeconds: 3600
+  keep: 48
+  keepDaily: 0           # 0: off (e.g. 7 with hourly backups: a week of daily points past `keep`)
+  keepWeekly: 0          # 0: off (e.g. 4: a month of weekly points)
+  partMi: 256            # larger objects go up in parts
+  # Secret with AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY (and optional AWS_SESSION_TOKEN)
+  credentialsSecret: ""
+  # Secret with key `recipients`: age public keys (age1…), one per line; backups are always encrypted
+  recipientsSecret: ""
+  # Secret with key ca.crt: a CA to trust for the endpoint besides the public roots
+  caSecret: ""
+  # A CronJob that restores the newest backup into a scratch volume and checks it (`restore.identitySecret`)
+  verify:
+    schedule: ""         # e.g. "30 4 * * *"; empty: no check
+    scratchMi: 2048
+
+restore:
+  # Secret with key `identity`: the age identity (AGE-SECRET-KEY-…) of a recipient, for `initFrom: s3://…` and the
+  # check; keep it apart from the cluster when you can (it reads every backup)
+  identitySecret: ""
+
+# An embedding model directory (model2vec) on the volume or in the image: the leader resolves `embed: true`.
+model: ""
+
+# A Secret with key `token`: the admin calls on port 7702 (membership, backup, snapshot, transfer) need it.
+adminTokenSecret: ""
+
+# Mutual TLS on the client (7700) and peer (7701) ports (ADR 0016 §5.2). Port 7702 (probes, metrics, admin with
+# `adminTokenSecret`) stays plain HTTP inside the NetworkPolicy. The replicas read Secret `<name>-tls` (ca.crt,
+# tls.crt, tls.key) and reload it when it changes: renewals and CA rotations need no restart.
+tls:
+  enabled: false
+  # job: `kurwa-server certs` makes the CA and the certificates (a hook Job before install and upgrade, a CronJob
+  #      that renews them); the CA key stays in Secret `<name>-ca`, mounted by no replica.
+  # certManager: cert-manager Certificates from `certManager.issuerRef` (a CA issuer: ca.crt must be in the Secrets).
+  source: job
+  certManager:
+    issuerRef: { name: "", kind: Issuer, group: cert-manager.io }
+    duration: 2160h
+    renewBefore: 720h
+  # Client certificates, one Secret `<name>-client-<client>` each (ca.crt, tls.crt, tls.key) for the client to mount;
+  # the client name is the principal of its connections.
+  clients: []
+  # Certificate names let in on the client port (`*` wildcards); default: `clients`; both empty: any the CA signed.
+  allowClients: []
+  # More names in the replicas' certificate (e.g. an external name).
+  extraNames: []
+  days: 90
+  renewDays: 30
+  caDays: 3650
+  caRenewDays: 365
+  reloadSeconds: 30
+  # the CronJob of source=job
+  renewSchedule: "17 3 * * *"
+
+# A Secret with key `tokens` (`name token` per line, tokens of 16+ characters): every client connection must call
+# `auth` with one of them first. Works with TLS or without it; reloaded when the Secret changes.
+clientTokens:
+  secret: ""
+
+# A Secret with key `keys`: `keyId base64-key` lines, the HMAC keys of signed chain checkpoints. The same Secret
+# for every replica: a replica whose key differs from the leader's stops instead of signing another checkpoint.
+# Rotation: add the new key id, wait until every replica reloaded it (`kurwa_checkpoint_keys`), then use it; keep
+# old ids (README).
+checkpointKeys:
+  secret: ""
+
+# The change feed (`changes`, Node `watch`): a Secret with key `acl`, `principal prefix,prefix` per line (principal =
+# the client token's name, else the client certificate's name; `*` for any connection or any prefix). Empty: every
+# connection that may call the client port reads the whole feed (events never carry values).
+feed:
+  aclSecret: ""
+
+# The leader enables a new command version by itself once every voter runs a build that applies it (README,
+# "Rolling upgrades"). false: run `kurwa-server enable-version N` after the upgrade instead.
+autoEnableVersion: true
+
+persistence:
+  size: 2Gi
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+
+# Memory follows the data: the store keeps its records and indexes in memory (README, "Sizing"). Either set
+# `sizing.dataMi` to the expected size of a snapshot (`kurwa_snapshot_bytes` in /metrics, MiB) and the chart sets
+# the memory request and limit from it (the memory entries of `resources` are then not used), or leave it 0 and set
+# `resources` yourself with the same rule.
+#   steady memory  ~ 1.8 x snapshot   (records with their text kept; 1.45 x with coldBodies, 1.1 x lean)
+#   limit          = 1.3 x steady + 64Mi   (a compaction and a reopen need up to ~1.25 x steady)
+sizing:
+  dataMi: 0
+resources:
+  requests:
+    cpu: 20m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+threads: 2
+terminationGracePeriodSeconds: 30
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+# Spread the replicas over nodes (soft by default: a one-node test cluster still schedules).
+antiAffinity: soft   # soft | hard | none
+topologySpreadConstraints: []
+nodeSelector: {}
+tolerations: []
+priorityClassName: ""
+
+service:
+  type: ClusterIP
+  clientPort: 7700
+
+networkPolicy:
+  enabled: true
+  # Who may call the client port 7700: podSelector / namespaceSelector terms (empty: any pod of this namespace).
+  clients: []
+  # Who may scrape /metrics on 7702 besides the replicas (e.g. the monitoring namespace).
+  metrics: []
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "7702"
+  prometheus.io/path: /metrics
+podLabels: {}
+extraArgs: []
+extraEnv: []

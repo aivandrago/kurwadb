@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kurwa-cluster
+description: KurwaDB in cluster mode (ADR 0016) - three kurwa-server replicas replicating the store with Raft.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

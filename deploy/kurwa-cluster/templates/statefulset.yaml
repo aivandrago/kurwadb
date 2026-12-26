@@ -1,0 +1,223 @@
+{{- $name := include "kurwa.name" . -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels: {{- include "kurwa.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ $name }}-peers
+  replicas: {{ .Values.replicas }}
+  # all at once: ordinal 0 starts a new cluster only when every peer answers
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels: {{- include "kurwa.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kurwa.selector" . | nindent 8 }}
+        {{- with .Values.podLabels }}{{ toYaml . | nindent 8 }}{{ end }}
+      {{- with .Values.podAnnotations }}
+      annotations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      {{- if ne .Values.antiAffinity "none" }}
+      affinity:
+        podAntiAffinity:
+          {{- if eq .Values.antiAffinity "hard" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels: {{- include "kurwa.selector" . | nindent 18 }}
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {{- include "kurwa.selector" . | nindent 20 }}
+          {{- end }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: kurwa
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - --id=ordinal
+            - --dir=/data/kurwa
+            - --peers={{ $name }}-{i}.{{ $name }}-peers.{{ .Release.Namespace }}.svc.cluster.local:7701
+            - --replicas={{ .Values.replicas }}
+            - --client=0.0.0.0:7700
+            - --peer=0.0.0.0:7701
+            - --http=0.0.0.0:7702
+            - --read={{ .Values.read }}
+            - --heartbeat-ms={{ .Values.raft.heartbeatMs }}
+            - --election-ms={{ .Values.raft.electionMs }}
+            - --snapshot-every={{ .Values.raft.snapshotEvery }}
+            - --snapshot-bytes={{ int64 .Values.raft.snapshotBytes }}
+            - --keep-after-snapshot={{ .Values.raft.keepAfterSnapshot }}
+            - --write-timeout-ms={{ .Values.raft.writeTimeoutMs }}
+            - --threads={{ .Values.threads }}
+            {{- if .Values.leaseReads }}
+            - --lease-reads
+            {{- end }}
+            {{- with .Values.initFrom }}
+            - --init-from={{ . }}
+            {{- end }}
+            {{- with .Values.model }}
+            - --model={{ . }}
+            {{- end }}
+            {{- if .Values.tls.enabled }}
+            - --tls-dir=/tls
+            - --tls-peers={{ include "kurwa.tlsPeers" . }}
+            {{- with include "kurwa.tlsClients" . }}
+            - --tls-clients={{ . }}
+            {{- end }}
+            - --tls-reload-s={{ .Values.tls.reloadSeconds }}
+            {{- end }}
+            {{- if .Values.clientTokens.secret }}
+            - --client-tokens=/tokens/tokens
+            {{- end }}
+            {{- if .Values.checkpointKeys.secret }}
+            - --checkpoint-keys=/ckeys/keys
+            {{- end }}
+            {{- if .Values.feed.aclSecret }}
+            - --feed-acl=/feedacl/acl
+            {{- end }}
+            {{- with .Values.backup.to }}
+            - --backup-to={{ . }}
+            - --backup-recipients=/backup-recipients/recipients
+            - --backup-every-s={{ int64 $.Values.backup.everySeconds }}
+            - --backup-keep={{ int64 $.Values.backup.keep }}
+            {{- with $.Values.backup.keepDaily }}
+            - --backup-keep-daily={{ int64 . }}
+            {{- end }}
+            {{- with $.Values.backup.keepWeekly }}
+            - --backup-keep-weekly={{ int64 . }}
+            {{- end }}
+            {{- end }}
+            {{- if or .Values.backup.to (hasPrefix "s3://" .Values.initFrom) }}
+            {{- include "kurwa.s3Args" . | nindent 12 }}
+            {{- end }}
+            {{- if and (hasPrefix "s3://" .Values.initFrom) .Values.restore.identitySecret }}
+            - --age-identity=/restore-identity/identity
+            {{- end }}
+            {{- if .Values.autoEnableVersion }}
+            - --auto-enable-version
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: HOSTNAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            {{- with .Values.adminTokenSecret }}
+            - name: KURWA_ADMIN_TOKEN
+              valueFrom: { secretKeyRef: { name: {{ . }}, key: token } }
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if and .Values.backup.credentialsSecret (or .Values.backup.to (hasPrefix "s3://" .Values.initFrom)) }}
+          envFrom:
+            - secretRef: { name: {{ .Values.backup.credentialsSecret }} }
+          {{- end }}
+          ports:
+            - { name: client, containerPort: 7700 }
+            - { name: peer, containerPort: 7701 }
+            - { name: http, containerPort: 7702 }
+          startupProbe:
+            httpGet: { path: /live, port: http }
+            periodSeconds: 2
+            failureThreshold: 150
+          livenessProbe:
+            httpGet: { path: /live, port: http }
+            periodSeconds: 10
+            failureThreshold: 6
+          readinessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 2
+            failureThreshold: 2
+          lifecycle:
+            # a leader hands its leadership on before it stops: writes pause for one round trip, not an election
+            preStop:
+              exec:
+                command: [kurwa-server, prestop, --to=127.0.0.1:7702]
+          resources: {{- include "kurwa.resources" . | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            {{- if .Values.tls.enabled }}
+            # the whole directory, not subPath: the kubelet updates it in place when the Secret changes
+            - { name: tls, mountPath: /tls, readOnly: true }
+            {{- end }}
+            {{- if .Values.clientTokens.secret }}
+            - { name: tokens, mountPath: /tokens, readOnly: true }
+            {{- end }}
+            {{- if .Values.checkpointKeys.secret }}
+            - { name: ckeys, mountPath: /ckeys, readOnly: true }
+            {{- end }}
+            {{- if .Values.feed.aclSecret }}
+            - { name: feedacl, mountPath: /feedacl, readOnly: true }
+            {{- end }}
+            {{- include "kurwa.s3Mounts" . | nindent 12 }}
+      {{- if or .Values.tls.enabled .Values.clientTokens.secret .Values.checkpointKeys.secret .Values.feed.aclSecret .Values.backup.to .Values.initFrom }}
+      volumes:
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret: { secretName: {{ $name }}-tls, defaultMode: 0440 }
+        {{- end }}
+        {{- if .Values.clientTokens.secret }}
+        - name: tokens
+          secret: { secretName: {{ .Values.clientTokens.secret }}, defaultMode: 0440, items: [{ key: tokens, path: tokens }] }
+        {{- end }}
+        {{- if .Values.checkpointKeys.secret }}
+        - name: ckeys
+          secret: { secretName: {{ .Values.checkpointKeys.secret }}, defaultMode: 0440, items: [{ key: keys, path: keys }] }
+        {{- end }}
+        {{- if .Values.feed.aclSecret }}
+        - name: feedacl
+          secret: { secretName: {{ .Values.feed.aclSecret }}, defaultMode: 0440, items: [{ key: acl, path: acl }] }
+        {{- end }}
+        {{- include "kurwa.s3Volumes" . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- with .Values.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}

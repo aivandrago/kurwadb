@@ -1,7 +1,7 @@
-# The Rust workspace: the store core, its Node binding and the `kurwa` CLI.
+# The Rust workspace: the store core, its Node binding, the `kurwa` CLI and the cluster mode (ADR 0016).
 [workspace]
 resolver = "2"
-members = ["core", "bindings/node", "cli"]
+members = ["core", "bindings/node", "cli", "cluster"]
 
 [profile.release]
 opt-level = 3

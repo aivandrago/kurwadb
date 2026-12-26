@@ -24,6 +24,7 @@
     <div class="knav-links">
       <a href="index.html#benchmarks">Benchmarks</a>
       <a href="index.html#features">Features</a>
+      <a href="index.html#cluster">Cluster</a>
       <a href="index.html#production">In production</a>
       <a href="dashboard.html">Dashboard</a>
       <a href="index.html#start">Start</a>
@@ -34,6 +35,7 @@
       <div class="knav-drop">
         <a href="index.html#benchmarks">Benchmarks</a>
         <a href="index.html#features">Features</a>
+        <a href="index.html#cluster">Cluster</a>
         <a href="index.html#production">In production</a>
         <a href="dashboard.html">Dashboard</a>
         <a href="index.html#start">Start</a>
@@ -277,7 +279,7 @@ s.chainAppend(<span class="c">'audit'</span>, { at: Date.now(), actor: <span cla
             <tr><th scope="row">Hybrid in the engine</th><td class="ours"><span class="yes">Yes:</span> RRF, filter first</td><td><span class="part">In the app</span></td><td><span class="yes">Yes</span> (rerankers)</td><td><span class="no">No</span> (local)</td><td><span class="yes">Yes</span> (prefetch + RRF)</td></tr>
             <tr><th scope="row">Built-in embedding</th><td class="ours"><span class="yes">Yes:</span> static model in the process</td><td><span class="no">No</span></td><td><span class="part">Registry:</span> pick a provider</td><td><span class="yes">Yes:</span> default ONNX model</td><td><span class="part">FastEmbed</span> in the client</td></tr>
             <tr><th scope="row">Durable before the answer</th><td class="ours"><span class="yes">Yes:</span> 1 fdatasync</td><td><span class="yes">Yes:</span> 1 fsync (WAL)</td><td><span class="no">No fsync seen</span></td><td><span class="yes">Yes:</span> 8 fsyncs</td><td><span class="yes">Yes:</span> 1 msync of the WAL</td></tr>
-            <tr><th scope="row">Replicas / cluster</th><td class="ours"><span class="part">Designed</span> (Raft, ADR 0016), not built</td><td><span class="no">No</span></td><td><span class="part">Enterprise product</span></td><td><span class="yes">Distributed deployment</span></td><td><span class="yes">Yes</span> (Raft, shards)</td></tr>
+            <tr><th scope="row">Replicas / cluster</th><td class="ours"><span class="yes">Yes:</span> Raft, 3+ replicas, mTLS (ADR 0016)</td><td><span class="no">No</span></td><td><span class="part">Enterprise product</span></td><td><span class="yes">Distributed deployment</span></td><td><span class="yes">Yes</span> (Raft, shards)</td></tr>
           </tbody>
         </table>
       </div>
@@ -315,11 +317,29 @@ s.chainAppend(<span class="c">'audit'</span>, { at: Date.now(), actor: <span cla
         <li><b>Context pack</b> (ADR 0006): question, scope and budget in, cited, deduplicated and diverse context out.</li>
         <li><b>Semantic answer cache</b> (ADR 0007), invalidated when a record the answer depended on changes.</li>
         <li><b>Episodic task memory</b> (ADR 0008): one redacted episode per finished task, retrievable as "similar past tasks".</li>
-        <li><b>Distributed mode for Kubernetes</b> (ADR 0016): a Raft-replicated log on a StatefulSet of 3, with the same API as the embedded engine.</li>
         <li><b>Access policies and atomic operations</b> (ADR 0019): record-level rules, deny by default, and a fixed set of atomic operations such as debit, claim and compare-and-set.</li>
       </ul>
       <p class="small"><a href="https://github.com/aivandrago/kurwadb/blob/main/docs/adr/README.md">All design records</a> ·
         <a href="https://github.com/aivandrago/kurwadb/blob/main/docs/POSITIONING.md">What it is and is not</a></p>
+    </div>
+  </section>
+
+  <section class="row" id="cluster">
+    <div class="rail"><span class="eyebrow">Cluster</span></div>
+    <div class="col">
+      <h2>One node, or three replicas with Raft</h2>
+      <p><code>kurwa-server</code> serves the same store over the network (<a href="https://github.com/aivandrago/kurwadb/blob/main/docs/adr/0016-distributed-mode.md">ADR 0016</a>):
+        a Raft-replicated log, mutual TLS and client tokens, a change feed, age-encrypted backups to S3-compatible storage,
+        and a Helm chart for Kubernetes. The embedded engine stays the default; a program moves to a cluster by configuration.</p>
+      <ul class="limits done">
+        <li><b>Writes:</b> counter add p50 0.43 ms, p99 1.88 ms; record put p99 1.35 ms, three replicas.</li>
+        <li><b>Reads:</b> linearizable p50 0.12 ms; stale read on a follower 0.054 ms.</li>
+        <li><b>Failover:</b> leader killed 30 times, longest write gap 0.92 s (4.84 s in a run of 50 kills with 256 MiB pods); 0 acknowledged writes lost of 5.6 million, 0 linearizability violations.</li>
+        <li><b>Footprint:</b> 5 MB resident idle and empty, 0.2–0.4% of a core idle; the image is about 13 MB.</li>
+      </ul>
+      <p class="small">Measured 2026-12-26 on one machine: a k3d cluster of three nodes in one 8-vCPU VM, sharing one disk and a virtual bridge
+        instead of a network. On real separate nodes every write adds the network round trips; the failure behaviour is the same.
+        Every number and its script: <a href="https://github.com/aivandrago/kurwadb/blob/main/docs/BENCHMARKS-cluster.md">BENCHMARKS-cluster.md</a>.</p>
     </div>
   </section>
 
@@ -337,6 +357,17 @@ KURWA_ADDON=$PWD/target/kurwa.node node --test bindings/node/test/*.test.js
 
 <span class="c"># embedding tests need a model2vec model directory, e.g. potion-base-8M</span>
 KURWA_MODEL=/path/to/potion-base-8M cargo test --workspace --release</pre>
+      <h3>Run with Docker</h3>
+      <p>The server image is built for linux/amd64 and linux/arm64, distroless, user 65532:
+        <code>registry.hypersurgery.dev/public/kurwa-server:0.1.0</code> (anonymous pull), also
+        <code>ghcr.io/aivandrago/kurwa-server:0.1.0</code> (public once its visibility is switched on).</p>
+<pre>docker run -d --name kurwa -p 127.0.0.1:7700:7700 -v kurwa-data:/data \
+  registry.hypersurgery.dev/public/kurwa-server:0.1.0
+docker exec kurwa kurwa-server status                  <span class="c"># a cluster of one; `kurwa-server ready` is the health check</span></pre>
+      <p class="small">Three replicas with mutual TLS and client tokens on one Docker host:
+        <a href="https://github.com/aivandrago/kurwadb/blob/main/deploy/docker-compose.yml"><code>deploy/docker-compose.yml</code></a>;
+        ports, defaults and the client side: <a href="https://github.com/aivandrago/kurwadb#run-with-docker">README, Run with Docker</a>;
+        Kubernetes: <a href="https://github.com/aivandrago/kurwadb/tree/main/deploy/kurwa-cluster">the chart</a>.</p>
       <p class="small">Then look into a store with the read-only <a href="https://github.com/aivandrago/kurwadb/blob/main/cli/README.md"><code>kurwa</code> CLI</a>.
         Every number on this site comes from a script in <a href="https://github.com/aivandrago/kurwadb/tree/main/bench"><code>bench/</code></a>.</p>
     </div>

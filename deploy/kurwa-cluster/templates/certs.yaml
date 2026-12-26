@@ -1,0 +1,152 @@
+{{- define "kurwa.certsPod" -}}
+{{- $name := include "kurwa.name" . -}}
+serviceAccountName: {{ $name }}-certs
+restartPolicy: OnFailure
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile: { type: RuntimeDefault }
+{{- with .Values.imagePullSecrets }}
+imagePullSecrets: {{- toYaml . | nindent 2 }}
+{{- end }}
+containers:
+  - name: certs
+    image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+    imagePullPolicy: {{ .Values.image.pullPolicy }}
+    args:
+      - certs
+      - --release={{ $name }}
+      - --instance={{ .Release.Name }}
+      - --names={{ include "kurwa.tlsNames" . }}
+      {{- with .Values.tls.clients }}
+      - --clients={{ join "," . }}
+      {{- end }}
+      - --days={{ .Values.tls.days }}
+      - --renew-days={{ .Values.tls.renewDays }}
+      - --ca-days={{ .Values.tls.caDays }}
+      - --ca-renew-days={{ .Values.tls.caRenewDays }}
+    resources:
+      requests: { cpu: 10m, memory: 16Mi }
+      limits: { cpu: 200m, memory: 64Mi }
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities: { drop: [ALL] }
+{{- end }}
+{{- if and .Values.tls.enabled (eq .Values.tls.source "job") }}
+{{- $name := include "kurwa.name" . -}}
+# `kurwa-server certs`: the CA and the certificates as Secrets, made before the replicas start and renewed daily
+# (only what is missing or due; see cluster/src/certs.rs). Its account may touch only the secrets it makes.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}-certs
+  labels: {{- include "kurwa.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-certs
+  labels: {{- include "kurwa.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+rules:
+  # create cannot be limited by name in RBAC; get and update are
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames:
+      - {{ $name }}-ca
+      - {{ $name }}-tls
+      {{- range .Values.tls.clients }}
+      - {{ $name }}-client-{{ . }}
+      {{- end }}
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-certs
+  labels: {{- include "kurwa.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}-certs }
+subjects:
+  - { kind: ServiceAccount, name: {{ $name }}-certs, namespace: {{ .Release.Namespace }} }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-certs
+  labels: {{- include "kurwa.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 6
+  template:
+    spec: {{- include "kurwa.certsPod" . | nindent 6 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}-certs
+  labels: {{- include "kurwa.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.tls.renewSchedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 6
+      template:
+        spec: {{- include "kurwa.certsPod" . | nindent 10 }}
+{{- end }}
+{{- if and .Values.tls.enabled (eq .Values.tls.source "certManager") }}
+{{- $name := include "kurwa.name" . -}}
+{{- $root := . }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}-tls
+  labels: {{- include "kurwa.labels" . | nindent 4 }}
+spec:
+  secretName: {{ $name }}-tls
+  commonName: {{ $name }}
+  dnsNames: {{- toYaml (splitList "," (include "kurwa.tlsNames" .)) | nindent 4 }}
+  usages: [server auth, client auth, digital signature, key encipherment]
+  duration: {{ .Values.tls.certManager.duration }}
+  renewBefore: {{ .Values.tls.certManager.renewBefore }}
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  issuerRef: {{- toYaml .Values.tls.certManager.issuerRef | nindent 4 }}
+{{- range .Values.tls.clients }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}-client-{{ . }}
+  labels: {{- include "kurwa.labels" $root | nindent 4 }}
+spec:
+  secretName: {{ $name }}-client-{{ . }}
+  commonName: {{ . }}
+  dnsNames: [{{ . }}]
+  usages: [client auth, digital signature, key encipherment]
+  duration: {{ $root.Values.tls.certManager.duration }}
+  renewBefore: {{ $root.Values.tls.certManager.renewBefore }}
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  issuerRef: {{- toYaml $root.Values.tls.certManager.issuerRef | nindent 4 }}
+{{- end }}
+{{- end }}

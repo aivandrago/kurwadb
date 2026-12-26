@@ -320,6 +320,167 @@ pub struct QueryIn {
     pub ef: Option<u32>,
 }
 
+fn filters_in(f: Option<Vec<FilterIn>>) -> Vec<k::Filter> {
+    f.unwrap_or_default()
+        .into_iter()
+        .map(|f| match f.any {
+            Some(vals) => k::Filter::In(f.field, vals.into_iter().map(val).collect()),
+            None => k::Filter::Range(f.field, f.gte.map(val), f.lt.map(val)),
+        })
+        .collect()
+}
+
+#[napi(object)]
+pub struct PackScopeIn {
+    pub node: Either<String, i64>,
+    /// task | own | ancestor | dependency
+    pub class: String,
+}
+
+#[napi(object)]
+pub struct PackMustIn {
+    pub coll: String,
+    pub kind: Option<String>,
+    pub filters: Option<Vec<FilterIn>>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
+pub struct PackSourceIn {
+    pub coll: String,
+    pub kind: Option<String>,
+    pub text: Option<bool>,
+    pub vector: Option<bool>,
+    pub external: Option<Vec<i64>>,
+    pub filters: Option<Vec<FilterIn>>,
+    pub k: Option<u32>,
+    pub share: Option<f64>,
+}
+
+/// ADR 0006: see core/src/pack.rs.
+#[napi(object)]
+pub struct PackIn {
+    pub text: Option<String>,
+    pub vector: Option<Vec<f64>>,
+    pub budget: Option<u32>,
+    pub scope: Option<Vec<PackScopeIn>>,
+    pub node_field: Option<String>,
+    pub must: Option<Vec<PackMustIn>>,
+    pub sources: Option<Vec<PackSourceIn>>,
+    /// task, own, ancestor, dependency
+    pub class_weights: Option<Vec<f64>>,
+    pub class_caps: Option<Vec<u32>>,
+    pub dedupe_cos: Option<f64>,
+    pub dedupe_bits: Option<u32>,
+    pub mmr_lambda: Option<f64>,
+    /// "" for none
+    pub tokens_field: Option<String>,
+    pub default_tokens: Option<u32>,
+}
+
+#[napi(object)]
+pub struct PackItemOut {
+    pub coll: String,
+    pub id: i64,
+    pub kind: String,
+    pub node: String,
+    pub class: String,
+    pub why: String,
+    pub score: f64,
+    pub tokens: u32,
+    pub version: i64,
+}
+
+#[napi(object)]
+pub struct PackDupOut {
+    pub coll: String,
+    pub id: i64,
+    pub dup_of_coll: String,
+    pub dup_of: i64,
+}
+
+#[napi(object)]
+pub struct PackOut {
+    pub items: Vec<PackItemOut>,
+    pub tokens: u32,
+    pub budget: u32,
+    pub dropped: u32,
+    pub dups: Vec<PackDupOut>,
+    pub over: bool,
+    /// hex
+    pub hash: String,
+}
+
+fn pack_in(q: PackIn) -> Result<k::PackQuery> {
+    let d = k::PackQuery::default();
+    let mut scope = Vec::new();
+    for s in q.scope.unwrap_or_default() {
+        let c = k::Class::parse(&s.class).ok_or_else(|| Error::new(Status::InvalidArg, format!("KURWA_INVALID: pack scope class {}: task, own, ancestor or dependency", s.class)))?;
+        scope.push((val(s.node), c));
+    }
+    let four = |v: Option<Vec<f64>>, dflt: [f32; 4]| -> [f32; 4] {
+        let mut o = dflt;
+        for (i, x) in v.unwrap_or_default().into_iter().take(4).enumerate() {
+            o[i] = x as f32;
+        }
+        o
+    };
+    let mut caps = [0usize; 4];
+    for (i, x) in q.class_caps.unwrap_or_default().into_iter().take(4).enumerate() {
+        caps[i] = x as usize;
+    }
+    Ok(k::PackQuery {
+        text: q.text.unwrap_or_default(),
+        vector: q.vector.map(|v| v.into_iter().map(|x| x as f32).collect()),
+        scope,
+        node_field: q.node_field.unwrap_or(d.node_field),
+        must: q.must.unwrap_or_default().into_iter().map(|m| k::PackMust { kind: m.kind.unwrap_or_else(|| m.coll.clone()), coll: m.coll, filters: filters_in(m.filters), limit: m.limit.unwrap_or(0) as usize }).collect(),
+        sources: q
+            .sources
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| k::PackSource {
+                kind: s.kind.unwrap_or_else(|| s.coll.clone()),
+                coll: s.coll,
+                text: s.text.unwrap_or(false),
+                vector: s.vector.unwrap_or(false),
+                external: s.external.map(|v| v.into_iter().map(|x| x as u64).collect()),
+                filters: filters_in(s.filters),
+                k: s.k.unwrap_or(0) as usize,
+                share: s.share.map(|x| x as f32),
+            })
+            .collect(),
+        budget_tokens: q.budget.unwrap_or(d.budget_tokens),
+        class_weights: four(q.class_weights, d.class_weights),
+        class_caps: caps,
+        dedupe_cos: q.dedupe_cos.map_or(d.dedupe_cos, |x| x as f32),
+        dedupe_bits: q.dedupe_bits.unwrap_or(d.dedupe_bits),
+        mmr_lambda: q.mmr_lambda.map_or(d.mmr_lambda, |x| x as f32),
+        tokens_field: match q.tokens_field {
+            Some(f) if f.is_empty() => None,
+            Some(f) => Some(f),
+            None => d.tokens_field,
+        },
+        default_tokens: q.default_tokens.unwrap_or(d.default_tokens),
+    })
+}
+
+fn pack_out(p: k::Pack) -> PackOut {
+    PackOut {
+        items: p
+            .items
+            .into_iter()
+            .map(|i| PackItemOut { coll: i.coll, id: i.id as i64, kind: i.kind, node: i.node, class: i.class.name().into(), why: i.why.name().into(), score: i.score as f64, tokens: i.tokens, version: i.version as i64 })
+            .collect(),
+        tokens: p.tokens,
+        budget: p.budget,
+        dropped: p.dropped,
+        dups: p.dups.into_iter().map(|(c, i, dc, di)| PackDupOut { coll: c, id: i as i64, dup_of_coll: dc, dup_of: di as i64 }).collect(),
+        over: p.over,
+        hash: p.hash.iter().map(|b| format!("{b:02x}")).collect(),
+    }
+}
+
 #[napi(object)]
 pub struct HitOut {
     pub id: i64,
@@ -758,6 +919,15 @@ pub struct Store {
 
 #[napi]
 impl Store {
+    /// Open a store directory for reading only, while another process may have it open for writing: no lock is
+    /// taken and no file is changed; it is a picture of a state the writer really had (core `Store::open_read_only`).
+    /// Every write call fails.
+    #[napi(factory)]
+    pub fn open_read_only(dir: String) -> Result<Store> {
+        let (s, _) = k::Store::open_read_only(dir, k::readonly::ReadOptions::default()).map_err(err)?;
+        Ok(Store { s })
+    }
+
     #[napi(factory)]
     pub fn open(dir: String, options: Option<OpenOptions>) -> Result<Store> {
         let mut o = k::Options::default();
@@ -964,6 +1134,13 @@ impl Store {
             None => (q.gte.map(val), q.lte.map(val)),
         };
         self.s.list(&coll, &q.field, lo, hi, q.limit.unwrap_or(1000) as usize, q.desc.unwrap_or(false)).into_iter().map(|x| x as i64).collect()
+    }
+
+    /// The context pack (ADR 0006).
+    #[napi]
+    pub fn pack(&self, q: PackIn) -> Result<PackOut> {
+        let q = pack_in(q)?;
+        Ok(pack_out(self.s.pack(&q).map_err(err)?))
     }
 
     #[napi]

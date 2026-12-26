@@ -137,6 +137,7 @@ p { max-width: 70ch; text-wrap: pretty; }
 .limits li::before { content: "✕"; position: absolute; left: 4px; top: 11px; color: var(--berry); font-weight: 700; }
 .limits li:last-child { border-bottom: 0; }
 .limits.next li::before { content: "→"; color: var(--teal); }
+.limits.done li::before { content: "✓"; color: var(--teal); }
 
 pre { margin: 0; padding: 16px 18px; background: var(--sunken); border: 2.5px solid var(--outline); border-radius: 14px; overflow-x: auto;
   font-size: 0.84rem; line-height: 1.7; }

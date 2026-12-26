@@ -1,0 +1,7 @@
+kurwa-cluster {{ .Release.Name }}: {{ .Values.replicas }} replicas.
+
+Clients:  {{ include "kurwa.name" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.clientPort }}
+          (Node: open({ cluster: ['{{ include "kurwa.name" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.clientPort }}'] }))
+Status:   kubectl exec {{ include "kurwa.name" . }}-0 -- kurwa-server status
+Backup:   kubectl exec {{ include "kurwa.name" . }}-1 -- kurwa-server backup nightly-1   (into /data/kurwa/backups/)
+Runbook:  deploy/kurwa-cluster/README.md

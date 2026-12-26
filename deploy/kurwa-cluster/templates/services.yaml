@@ -1,0 +1,27 @@
+# Peers: one DNS name per pod (<name>-<i>.<name>-peers), also while a pod is not ready - replicas must reach each
+# other to form the cluster and to elect a leader.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kurwa.name" . }}-peers
+  labels: {{- include "kurwa.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {{- include "kurwa.selector" . | nindent 4 }}
+  ports:
+    - { name: peer, port: 7701, targetPort: peer }
+    - { name: http, port: 7702, targetPort: http }
+---
+# Clients: ready replicas only (a replica is ready when it knows a leader and has applied the log); any replica
+# serves, followers forward writes and linearizable reads.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kurwa.name" . }}
+  labels: {{- include "kurwa.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector: {{- include "kurwa.selector" . | nindent 4 }}
+  ports:
+    - { name: client, port: {{ .Values.service.clientPort }}, targetPort: client }

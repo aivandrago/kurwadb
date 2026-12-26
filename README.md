@@ -7,16 +7,16 @@
 
 **An embedded memory engine for AI agents.** The context, answer cache, task history, budgets and audit log an agent
 needs, in one library inside the agent's own process — and, when the agent runs in Kubernetes, the same engine as a
-small replicated cluster (designed, [ADR 0016](docs/adr/0016-distributed-mode.md)). Its first user is
+small replicated cluster ([ADR 0016](docs/adr/0016-distributed-mode.md), chart in [`deploy/kurwa-cluster`](deploy/kurwa-cluster)). Its first user is
 devops-operator ("dop"), an AI DevOps agent.
 
 | | |
 |---|---|
 | Code | [`core/`](core) (Rust, `kurwa-core`), [`bindings/node`](bindings/node) (`@kurwa/core`, N-API), [`cli/`](cli/README.md) (`kurwa`) |
-| Data | typed records with secondary and composite indexes, BM25 full-text, int8 vectors with hybrid search and an in-process static embedding model, TTL cache, fail-closed counters, hash-chained streams, key sets |
+| Data | typed records with secondary and composite indexes, BM25 full-text, int8 vectors with hybrid search and an in-process static embedding model, TTL cache, fail-closed counters, hash-chained streams, key sets, a context pack (musts, fused rankings, diversity, dedupe, token budget; [ADR 0006](docs/adr/0006-context-pack.md)) |
 | Writes | transactions, unique constraints, record TTL, sequences, migrations, sealed values |
 | Durability | write-ahead log + snapshots, fsync before acknowledging counters and chains, one writer process per directory |
-| Interfaces | in-process API (Rust, Node), read-only CLI; no server, no port |
+| Interfaces | in-process API (Rust, Node), read-only CLI; cluster mode: `kurwa-server` (Raft, mutual TLS, change feed, encrypted backups to S3) behind the same Node API |
 
 * **Built** ([ADR index](docs/adr/README.md)): the store for dop (0004), read-only inspection (0005), the vector index
   with a binary pre-filter and int8 rescoring (0020), and the store features of phase 3, step 0 (0017).
@@ -36,6 +36,50 @@ devops-operator ("dop"), an AI DevOps agent.
 </picture>
 
 More, with diagrams of the write path, recovery and search: [docs/architecture.md](docs/architecture.md).
+
+## Run with Docker
+
+`kurwa-server` serves the store over the network: one node, or three and more replicas that replicate it with Raft
+([ADR 0016](docs/adr/0016-distributed-mode.md), [cluster/README.md](cluster/README.md)). The image
+`registry.hypersurgery.dev/public/kurwa-server` is distroless (about 13 MB), runs as user 65532, and is built for
+linux/amd64 and linux/arm64; tags are the version (`0.1.0`) and `latest`.
+
+One node, data in a named volume, the client port on this machine only:
+
+```sh
+docker run -d --name kurwa -p 127.0.0.1:7700:7700 -v kurwa-data:/data registry.hypersurgery.dev/public/kurwa-server:0.1.0
+docker exec kurwa kurwa-server status          # term, leader, indexes; `kurwa-server ready` is the health check
+```
+
+| Port | What |
+|------|------|
+| 7700 | clients: framed JSON requests ([the wire](cluster/README.md#the-wire); the Node binding's `open({ cluster: ['host:7700'] })`) |
+| 7701 | Raft between replicas |
+| 7702 | HTTP: `/live`, `/ready`, `/metrics`, `/status` and admin calls; keep it private or set `KURWA_ADMIN_TOKEN` |
+
+* Defaults: `serve --id 0 --advertise 127.0.0.1:7701 --dir /data` (a cluster of one). Every flag also reads from
+  `KURWA_<FLAG>` (`--client-tokens` is `KURWA_CLIENT_TOKENS`); arguments after the image name replace the defaults.
+* The node stops cleanly on SIGTERM (`docker stop`); acknowledged writes are on disk and survive a restart.
+* A bind mount instead of a volume must be writable by user 65532 (`chown 65532:65532 <dir>`).
+* Anything beyond this machine needs client tokens and TLS, as in the cluster below.
+
+Three replicas with mutual TLS and client tokens on one Docker host,
+[deploy/docker-compose.yml](deploy/docker-compose.yml):
+
+```sh
+cd deploy
+mkdir -m 700 secrets
+(umask 022; printf 'app %s\n' "$(openssl rand -hex 24)" > secrets/tokens)   # "name token" lines, one per client
+docker compose up -d                       # certs (CA, replica and client certificates), then kurwa-0..2
+docker compose exec kurwa-0 kurwa-server status
+docker compose cp certs:/data/kurwa-client-app ./client-tls                  # ca.crt, tls.crt, tls.key for the client
+```
+
+A client uses the client certificate and its token. From this machine, kurwa-0's published port with the server
+name of its certificate: `open({ cluster: ['127.0.0.1:7700'], tls: { dir: './client-tls', servername: 'kurwa-0' },
+token })` (Node); inside the compose network `cluster: ['kurwa-0:7700', 'kurwa-1:7700', 'kurwa-2:7700']`. Writes go through the leader
+from any replica; the cluster keeps writing with one replica down. For Kubernetes use the chart in
+[`deploy/kurwa-cluster`](deploy/kurwa-cluster) (sizing, certificates, backups to S3, upgrades).
 
 ## Build and test
 

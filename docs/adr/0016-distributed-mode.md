@@ -1,8 +1,8 @@
 # ADR 0016: Distributed mode for Kubernetes — a Raft-replicated store
 
-* **Status:** proposed (2026-12-22: a distributed cluster is needed, because the agent will run in
-  Kubernetes). Build **after** the phase-2 read flip of
-  ADR 0004; the embedded store stays the default until this mode passes every gate in §9.
+* **Status:** accepted, built (2026-12-26). Proposed 2026-12-22 (a distributed cluster is needed, because the agent
+  will run in Kubernetes); built ahead of the phase-2 read flip of ADR 0004. The embedded store stays the default.
+  What the build changed against this design: §13. Measurements: [BENCHMARKS-cluster.md](../BENCHMARKS-cluster.md).
 * **Date:** 2026-12-22
 * **Relates to:** ADR 0004 (the embedded core, §5.5 step D),
   ADR 0005 (read-only inspection), ADR 0009 (segments), ADR 0012 (model ids), ADR 0013 (change feeds).
@@ -163,7 +163,7 @@ NetworkPolicy              7700 only from dop pods (core, pollers, receiver); 77
 `@kurwa/core` gets an **async interface** that both engines implement:
 
 ```ts
-const store = await Kurwa.open({ dir: '/op/data/hs/kurwa' });                        // embedded (as today, wrapped)
+const store = await Kurwa.open({ dir: '/data/kurwa' });                        // embedded (as today, wrapped)
 const store = await Kurwa.open({ url: 'kurwas://kurwa.dop.svc:7700',
                                  tls: { ca, cert, key }, consistency: 'linearizable' }); // cluster
 await store.counterAdd([...]); await store.pack({...}); store.subscribe(filter, cb);
@@ -295,3 +295,92 @@ On a 3-node test cluster (k3d on the build server, and a real 3-node cluster bef
 * Leaderless writes or multi-leader merge (§2 (c)).
 * Public wire protocols (PostgreSQL, Redis, …): dropped by ADR 0004 and not brought back.
 * A separate Kubernetes operator in the first release (the binary's controller and a Helm/kustomize manifest).
+
+## 13. As built (2026-12-26)
+
+Code: `cluster/` (crate `kurwa-cluster`: consensus, state machine, server, client, checkers, simulation),
+`bindings/node/cluster.js` (the Node client), `deploy/kurwa-cluster/` (image and Helm chart, runbook in its README),
+`bench/cluster/` (the k3d and Chaos Mesh driver). Measured §9 values: [BENCHMARKS-cluster.md](../BENCHMARKS-cluster.md)
+— every measured gate passes; `pack` remote and RAM at dop's ×10 are not measured yet, and the 100 hours of chaos
+runs (§9.1 gate) are not done (two k3d runs of ~25 minutes each, and a simulation sweep of 1 000 seeds per cluster size).
+
+What differs from the design above:
+
+* **Names and layout.** A separate crate `cluster/` on top of `kurwa-core`, not a module in core. The binary is
+  `kurwa-server`, not `kurwad`; cluster operations are its subcommands (`kurwa-server cluster init|restore|export|
+  force-new`, `member add|promote|remove`, `backup`, `enable-version`, `status`, `prestop`, `transfer-leader`),
+  because the `kurwa` CLI stays read-only (ADR 0005). `raft/membership` is not a separate file: membership lives in
+  the log and the snapshot meta.
+* **Wire (§5.2).** Framed TCP (`[u32 len][u32 crc32][payload]`) as designed, but client bodies are JSON (method,
+  arguments, client id + sequence, consistency) and peer bodies postcard; no streaming `subscribe` yet.
+  **Mutual TLS** (rustls, TLS 1.3 only) on 7700 and 7701 with `--tls-dir` (a TLS Secret: ca.crt, tls.crt,
+  tls.key): both sides present a certificate of the CA, and a replica checks the other side's certificate names
+  against an allow list per port (`--tls-peers`: the replicas' wildcard; `--tls-clients`: the client names). The
+  files are read again when they change: renewals and CA rotations need no restart (new connections use the new
+  certificates, pooled peer connections are dropped). Certificates come from cert-manager (`tls.source:
+  certManager`) or from `kurwa-server certs` (a hook Job before install/upgrade and a daily CronJob, Secrets
+  through the Kubernetes API; the CA key stays in a Secret no replica mounts; a CA is rotated in two steps, the
+  next CA joining the trust bundle a day before certificates move to it). **Client tokens** (`--client-tokens`,
+  `name token` lines from a Secret, reloaded on change): every client connection calls `auth` first; the name is
+  the connection's principal. 7702 stays plain HTTP (probes, metrics, admin with its bearer token) inside the
+  NetworkPolicy. Measured on k3d (`bench/cluster/tls-k3d.sh`): a 240 s checked workload over TLS with a token, the
+  certificates rotated in the middle of it — 113 733 acknowledged writes, no violation, every replica on the new
+  certificate 30 s after the Secret changed, no restart; a plain client and a wrong token refused.
+* **Client API (§5.1).** `open({ dir })` / `open({ cluster: ['host:7700', …], tls, token })` in `@kurwa/core`,
+  not `Kurwa.open({ url, tls })`; both return the same async store; `clusterFeatures` lists what the cluster
+  client supports beyond the embedded calls. Cluster-only calls: `leaseAcquire/Renew/Release`,
+  `lease`, `fenced`, `effectOnce`, `clusterStatus`, `pack` (ADR 0006, a read). Command version 2 adds `setDrop` and `chainCheckpoint`
+  over the network (and the reads `setScan`, `chainCheckpoints`): a signed checkpoint names a key id and the key's
+  fingerprint, the key itself stays in the replicas' key file (`--checkpoint-keys`); a replica with another key
+  for the id stops applying instead of signing a different checkpoint. `--auto-enable-version` (the chart's
+  default) lets the leader raise the version once every voter applies it.
+* **Vectors (§3.1).** Commands carry the leader's f32 vector, not int8; every replica applies the same vector, so
+  indexes are still identical.
+* **Snapshots (§3.3).** A snapshot every 10 000 applied entries or 32 MiB of log after the last one (defaults);
+  the Raft log is purged up to the snapshot. An install ships the store as one bundle (snapshot, segments, chains) in 1 MiB chunks
+  with CRCs; the whole bundle's checksum is verified before the switch (no separate `chainVerify` at install; the
+  chain identity is checked by the store digest in the k3d runs).
+* **Formation (§3.4).** Ordinal 0 bootstraps only when **every** peer answers and none has a cluster (not "no peer
+  answers"): a pod that cannot see its peers never starts a second cluster. A member asking to join with an empty
+  directory while the cluster still lists it is refused (its data was lost; an operator removes it first, then it
+  rejoins as a learner). `cluster init --from <embedded dir or bundle>` seeds the base; joins wait until the base is
+  sealed into a snapshot.
+* **Backups (§6).** Built into the server instead of a CronJob: with `--backup-to s3://…` the voter with the lowest
+  id that is not the leader takes a consistent bundle every period, encrypts it with age (the `age` crate, X25519
+  recipients) and uploads it with a small SigV4 client (any S3-compatible endpoint, path-style or virtual-host,
+  multipart above a size), keeping the newest N per cluster id plus, optionally, the newest of each of the last N
+  UTC days and ISO weeks (`--backup-keep-daily` / `--backup-keep-weekly`; names that do not parse are never
+  deleted). The outcome is a replicated command (version 3,
+  `BackupDone`), so every replica reports `lastBackup` and the schedule survives restarts and leader changes.
+  Restore: `cluster init --from-backup s3://…` or `--init-from s3://…` on the bootstrapping replica (only that one:
+  a joiner ignores `--init-from`); the chart's restore drill CronJob restores the newest into a scratch volume. The
+  drill checks that the backup opens and counts records; it does not run `chainVerify` yet. Bundles hold the chains,
+  so their last hashes are in every backup.
+* **Detach (§3.2)** is `cluster export <dir> <bundle>` (a bundle that opens as an embedded store), not an in-place
+  `detach`.
+* **Watches (§7)**: the change feed over the network is `changes(since, filter, waitMs)` on the client port, positions
+  = Raft log indexes (ADR 0013 §2.2 with the replicated log as the feed): events derived from the committed
+  commands (no values), a long poll instead of a server push (the consumer pulls the next page when it is ready:
+  backpressure without a protocol for it), `truncated: oldest` for purged positions, per-principal prefixes
+  (`--feed-acl`). Node `watch(filter, onEvents, { since })` follows it. `effectOnce`, leases with fences and
+  counters with limits are built.
+* **Simulation (§9.1).** The real openraft and state machine on paused tokio with a seeded in-memory network
+  (`cluster/src/sim.rs`), not turmoil or madsim: partitions, one-way cuts, loss, delays, crashes, restarts, clock
+  skew, and storage faults: fsync errors injected into the Raft log (a failed append is rolled back, the replica stops
+  and starts again from its disk), a follower killed while a snapshot is being installed (the install stops half
+  way), a replica killed again right after it restarted. No crash "at every await point".
+* **Checkers (§9.1).** A purpose-built linearizability checker for the increment-only counter (O(n log n)) and a lease
+  checker (exclusive grants, growing fences) in `cluster/src/check.rs`, not Porcupine; the general case is not needed
+  for these two objects.
+* **Faults on k3d.** Chaos Mesh partition, loss, delay, clock skew, I/O latency and pod kills as designed, and in
+  the long run (`bench/cluster/chaos-long.sh`) also IOChaos fsync/fdatasync errors (EIO on half the calls) and a
+  follower that loses its volume and is killed twice during the snapshot install. A replica that meets a storage
+  error stops applying and exits (`exit 70`), the container restarts it from its disk. The 100-hour gate is
+  running (progress in BENCHMARKS-cluster.md).
+* **Resources (§4).** The chart's 256 Mi limit fits dop's data, not large stores: the store keeps its indexes in
+  memory. A reopen used to need ~1.7 × the running process (the snapshot file in memory next to the state, and the
+  whole log after the snapshot in one batch), so a limit sized for the running process made the restarted pod
+  OOM-kill itself in a loop (seen in the first k3d run). Fixed: the snapshot is mapped and released as it is read
+  and written as it is encoded, and replicas snapshot by log size too (`--snapshot-bytes`, 32 MiB); a reopen now
+  peaks at 1.06–1.24 × the steady memory. The chart sizes memory from the expected snapshot size (`sizing.dataMi`);
+  its README has the rule and the measured table.

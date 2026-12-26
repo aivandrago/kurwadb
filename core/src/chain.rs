@@ -177,6 +177,8 @@ pub struct Chain {
     base: u64,
     ckpts: Vec<Checkpoint>,
     ckpt_log: Option<Log>,
+    /// fsync each row before it is acknowledged (off for a cluster replica: its log is the replicated one).
+    pub(crate) sync: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -348,7 +350,7 @@ impl Chain {
                 return Err(Error::Corrupt(format!("{}: the chain ends at row {} before its checkpoint at {base}", path.display(), n - 1)));
             }
         }
-        let mut c = Chain { log, offsets, ats, last, base, ckpts, ckpt_log };
+        let mut c = Chain { log, offsets, ats, last, base, ckpts, ckpt_log, sync: true };
         if skipped > 0 && !read_only {
             c.rewrite()?;
         }
@@ -477,7 +479,9 @@ impl Chain {
     fn push(&mut self, r: Row) -> Result<Row, Error> {
         let off = self.log.append(&encode(&r))?;
         // durable before it is acknowledged: an audit row must survive a power cut
-        self.log.sync()?;
+        if self.sync {
+            self.log.sync()?;
+        }
         self.offsets.push(off);
         self.ats.push(r.at);
         self.last = r.hash;

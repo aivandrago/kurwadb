@@ -1,7 +1,7 @@
 # ADR 0006: Context pack — one call from a question to a cited, budgeted context
 
-* **Status:** proposed (2026-12-22); build after the phase-2 read flip of
-  [ADR 0004 §5.4](0004-kurwadb-for-dop.md#54-shadow-reads-and-the-switch-of-reads)
+* **Status:** accepted; core, Node binding and cluster API built 2026-12-26 (§5a); dop's use (§3, shadow packs) after
+  the phase-2 read flip of [ADR 0004 §5.4](0004-kurwadb-for-dop.md#54-shadow-reads-and-the-switch-of-reads)
 * **Date:** 2026-12-22
 * **Builds on:** ADR 0004 (records, BM25, vectors, rank fusion), [ADR 0011](0011-graph-traversal.md) (scopes as a
   traversal), [ADR 0014](0014-usage-feedback-ranking.md) (feedback weights). Feeds [ADR 0007](0007-semantic-answer-cache.md)
@@ -167,6 +167,29 @@ episode count passes 100; the first release is judged on latency, waste and the 
 * **Dedupe drops the one that mattered.** The `dupOf` pairs are returned and shown in the step's context view, so a
   person sees what was folded.
 * **Token estimate.** characters / 4 is dop's own estimate; a tokenizer is not in scope (§7).
+
+## 5a. As built (2026-12-26)
+
+Steps 1 and 2 of the rollout are done: record versions were already there (the write sequence of a record's last put,
+`Doc::version`), and `Store::pack` is in `core/src/pack.rs`, in the Node binding (`store.pack(q)`, the same shape on
+`open({ dir })` and `open({ cluster })`) and on the cluster's client port (`pack`, answered by a replica from its
+state like other reads). Differences from §2:
+
+* **Scope** is given by the caller as nodes with a class (`scope: { node: class }`); the traversal form waits for
+  ADR 0011. With no scope, every record is a candidate of class `own`.
+* **Feedback weights, `mark_shown` and `as_of`** are not there (ADR 0014, ADR 0010 are not built).
+* **Per-class caps** (`classCaps`) express today's per-scope top-k; `share` caps a source's part of the budget.
+* **SimHash** is computed at pack time for the candidates without a vector (not kept at put time); records stored
+  `indexOnly` have no text in the store, so they are deduplicated by vector only.
+* **Token count**: an integer field (`tokensField`, default `tokens`), else the text's characters / 4, else
+  `defaultTokens` (50).
+* The rankings are read before the store's lock is taken for the candidates' records: a write between the two can
+  change a candidate's version; the hash names the versions that were packed.
+
+Tests: `core/tests/pack.rs` (must-haves first, scope, filters, duplicates by vector and by SimHash, external
+rankings, class weights, budget, share, caps, `over`, determinism, the hash following record versions; a property
+test that the budget holds whenever the must-haves fit). Measured at ten times dop's live sizes:
+[BENCHMARKS-cluster.md](../BENCHMARKS-cluster.md#context-pack-at-dop-10).
 
 ## 6. Rollout order
 

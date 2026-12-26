@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   embedded:
-    name: Rust core, CLI and Node binding
+    name: Rust core, CLI, cluster and Node binding
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,5 +29,5 @@ jobs:
       - name: Node binding tests
         run: |
           cp target/release/libkurwa_node.so target/kurwa.node
-          KURWA_ADDON="$PWD/target/kurwa.node" node --test bindings/node/test/*.test.js
+          KURWA_ADDON="$PWD/target/kurwa.node" KURWA_SERVER="$PWD/target/release/kurwa-server" node --test bindings/node/test/*.test.js
 

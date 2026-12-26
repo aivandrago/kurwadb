@@ -51,6 +51,24 @@ test('a second open of the same directory is refused', () => {
   assert.throws(() => s.cacheSet('a', 'b'), /KURWA_CLOSED/);
 });
 
+test('openReadOnly: a picture beside the writer, no lock, writes refused', () => {
+  const d = dir();
+  const w = Store.open(d, { durability: 'always' });
+  w.schemaSet('t', { version: 1, coldBodies: true, fieldIndex: false, indexes: [{ name: 'by', fields: ['k', 'n'] }] });
+  w.txn([{ put: 't', record: { id: 1, body: '{"a":1}', fields: { k: 'x', n: 1 } } }, { put: 't', record: { id: 2, body: '{"a":2}', fields: { k: 'x', n: 2 } } }]);
+  const r = Store.openReadOnly(d);
+  assert.equal(r.get('t', 1).body, '{"a":1}');
+  assert.deepEqual(r.listIndex('t', { index: 'by', prefix: ['x'], desc: true }), [2, 1]);
+  assert.deepEqual(r.getBodies('t', [2]), ['{"a":2}']);
+  assert.throws(() => r.put('t', { id: 3, body: '{}' }));
+  w.put('t', { id: 3, body: '{"a":3}', fields: { k: 'x', n: 3 } });
+  assert.equal(r.get('t', 3), undefined, 'a picture: later writes are not seen');
+  assert.equal(Store.openReadOnly(d).get('t', 3).body, '{"a":3}', 'open again to see them');
+  w.close();
+  r.close();
+  rmSync(d, { recursive: true, force: true });
+});
+
 test('cache with ttl and prefix scan', async () => {
   const s = Store.open(dir(), { durability: 'never' });
   s.cacheSet('drafts:ws:Q:F1', '{"a":1}');

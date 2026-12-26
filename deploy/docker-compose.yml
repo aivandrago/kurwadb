@@ -1,0 +1,76 @@
+# Three kurwa-server replicas (cluster mode, ADR 0016) on one Docker host, with mutual TLS and client tokens.
+#
+#   cd deploy                      # paths below are relative to this file
+#   mkdir -m 700 secrets
+#   (umask 022; printf 'app %s\n' "$(openssl rand -hex 24)" > secrets/tokens)   # one "name token" line per client
+#   docker compose up -d
+#
+# Needs Docker Engine 26+ and Compose 2.26+ (volume subpaths: the replicas see their certificate, not the CA key).
+#
+# `certs` runs first and writes a CA, the replicas' certificate and one client certificate per --clients name into
+# the `tls` volume (kurwa-ca/, kurwa-tls/, kurwa-client-app/); it renews what is due on every `up`, the replicas
+# read renewed files within 30 s. A client needs kurwa-client-app/{ca.crt,tls.crt,tls.key} (copy them out with
+# `docker compose cp certs:/data/kurwa-client-app .` after `up`), a token from secrets/tokens and the server name
+# kurwa-0, kurwa-1 or kurwa-2 (README, "Run with Docker"). The client port of kurwa-0 is published on 127.0.0.1
+# only; 7701 (Raft) and 7702 (probes, metrics, admin) stay inside the compose network.
+#
+# A replica that is not the leader forwards writes to the leader, so a client may use any of them. Losing one
+# replica keeps the cluster writable; losing two stops writes until one is back (no data is lost).
+
+x-kurwa: &kurwa
+  image: ${KURWA_IMAGE:-registry.hypersurgery.dev/public/kurwa-server:0.1.0}
+  restart: unless-stopped
+  depends_on:
+    certs:
+      condition: service_completed_successfully
+  environment:
+    KURWA_PEERS: kurwa-0:7701,kurwa-1:7701,kurwa-2:7701
+    KURWA_TLS_DIR: /tls
+    KURWA_TLS_PEERS: kurwa-*          # the replicas' certificate; client certificates are refused on 7701
+    KURWA_TLS_CLIENTS: app            # client certificate names let in on 7700
+    KURWA_CLIENT_TOKENS: /run/secrets/kurwa_tokens
+  secrets: [kurwa_tokens]
+  stop_grace_period: 30s
+
+services:
+  certs:
+    image: ${KURWA_IMAGE:-registry.hypersurgery.dev/public/kurwa-server:0.1.0}
+    command: [certs, --release, kurwa, --names, "kurwa-0,kurwa-1,kurwa-2", --clients, app, --out, /data]
+    volumes: [tls:/data]
+    restart: "no"
+    healthcheck: { disable: true }
+
+  kurwa-0:
+    <<: *kurwa
+    hostname: kurwa-0
+    command: [serve, --id, "0"]
+    ports: ["127.0.0.1:7700:7700"]
+    volumes:
+      - data-0:/data
+      - { type: volume, source: tls, target: /tls, read_only: true, volume: { subpath: kurwa-tls } }
+
+  kurwa-1:
+    <<: *kurwa
+    hostname: kurwa-1
+    command: [serve, --id, "1"]
+    volumes:
+      - data-1:/data
+      - { type: volume, source: tls, target: /tls, read_only: true, volume: { subpath: kurwa-tls } }
+
+  kurwa-2:
+    <<: *kurwa
+    hostname: kurwa-2
+    command: [serve, --id, "2"]
+    volumes:
+      - data-2:/data
+      - { type: volume, source: tls, target: /tls, read_only: true, volume: { subpath: kurwa-tls } }
+
+secrets:
+  kurwa_tokens:
+    file: ./secrets/tokens
+
+volumes:
+  tls:
+  data-0:
+  data-1:
+  data-2:

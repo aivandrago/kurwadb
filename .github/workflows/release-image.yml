@@ -1,0 +1,58 @@
+name: Release image
+
+# A tag v<version> (the version in cluster/Cargo.toml) builds the kurwa-server image for linux/amd64 and
+# linux/arm64 (compiled on the runner and cross-linked, no emulation) and pushes it to
+# ghcr.io/<owner>/kurwa-server as <version> and latest. No provenance, SBOM or git metadata in the image: only
+# the OCI labels of the Dockerfile.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-image
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Version
+        id: v
+        run: |
+          set -eu
+          V=$(sed -n 's/^version = "\(.*\)"$/\1/p' cluster/Cargo.toml | head -1)
+          [ "${GITHUB_REF_NAME}" = "v$V" ] || { echo "tag ${GITHUB_REF_NAME} does not match cluster/Cargo.toml version $V"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/kurwa-server" >> "$GITHUB_OUTPUT"
+      - name: Build and push
+        env:
+          V: ${{ steps.v.outputs.version }}
+          IMAGE: ${{ steps.v.outputs.image }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILDX_GIT_INFO: "false"
+        run: |
+          set -eu
+          echo "$TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker buildx create --name release --driver docker-container --use
+          docker buildx build --provenance=false --sbom=false \
+            --platform linux/amd64,linux/arm64 -f deploy/kurwa-cluster/Dockerfile \
+            --build-arg VERSION="$V" --build-arg REVISION="${GITHUB_SHA}" \
+            -t "$IMAGE:$V" -t "$IMAGE:latest" --push .
+          docker logout ghcr.io
+      - name: Check
+        env:
+          V: ${{ steps.v.outputs.version }}
+          IMAGE: ${{ steps.v.outputs.image }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE:$V"
+          docker run --rm "$IMAGE:$V" --help 2>&1 | head -1

@@ -7,7 +7,7 @@
   "type": "commonjs",
   "main": "index.js",
   "types": "index.d.ts",
-  "files": ["index.js", "index.d.ts", "kurwa.*.node"],
+  "files": ["index.js", "shape.js", "cluster.js", "index.d.ts", "kurwa.*.node"],
   "engines": { "node": ">=22" },
   "scripts": {
     "build": "cargo build --release -p kurwa-node && node scripts/copy-addon.js",

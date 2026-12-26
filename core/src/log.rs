@@ -81,6 +81,19 @@ impl Log {
         Ok(at)
     }
 
+    /// Cut the log back to `at` (the start of a frame, or `len`): the bytes after it are zeroed, so a later open ends
+    /// the log there, and synced (a replicated log drops entries a new leader overwrote).
+    pub fn truncate(&mut self, at: u64) -> Result<(), Error> {
+        if at >= self.len {
+            return Ok(());
+        }
+        zero_range(&self.file, at, self.len).map_err(|e| Error::io(&self.path, e))?;
+        self.file.sync_data().map_err(|e| Error::io(&self.path, e))?;
+        self.len = at;
+        self.dirty = false;
+        Ok(())
+    }
+
     pub fn sync(&mut self) -> Result<(), Error> {
         if self.dirty {
             self.file.sync_data().map_err(|e| Error::io(&self.path, e))?;

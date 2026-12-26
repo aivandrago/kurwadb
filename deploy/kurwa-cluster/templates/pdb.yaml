@@ -1,0 +1,12 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+# At most one replica down by choice (a drain, an upgrade): a quorum of 3 survives it.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "kurwa.name" . }}
+  labels: {{- include "kurwa.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels: {{- include "kurwa.selector" . | nindent 6 }}
+{{- end }}

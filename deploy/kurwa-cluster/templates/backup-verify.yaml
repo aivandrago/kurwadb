@@ -1,0 +1,76 @@
+{{- if and .Values.backup.to .Values.backup.verify.schedule }}
+{{- if not .Values.restore.identitySecret }}
+{{- fail "backup.verify.schedule needs restore.identitySecret (the age identity that reads the backups)" }}
+{{- end }}
+{{- $name := include "kurwa.name" . -}}
+# A restore drill: the newest backup is downloaded, decrypted and opened as a new cluster in a scratch volume
+# (`kurwa-server cluster init --from-backup`); the job fails when that does not work. The same command restores into
+# an empty replica directory (README, "Backups").
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}-backup-verify
+  labels: {{- include "kurwa.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.backup.verify.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels: {{- include "kurwa.labels" . | nindent 12 }}
+            app.kubernetes.io/component: backup-verify
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            # the Secrets are mounted 0440: readable through the group
+            fsGroup: 65532
+            seccompProfile: { type: RuntimeDefault }
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: verify
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args:
+                - cluster
+                - init
+                - --from-backup={{ .Values.backup.to }}
+                - --age-identity=/restore-identity/identity
+                - --dir=/scratch/replica
+                {{- include "kurwa.s3Args" . | nindent 16 }}
+              {{- with .Values.backup.credentialsSecret }}
+              envFrom:
+                - secretRef: { name: {{ . }} }
+              {{- end }}
+              resources:
+                requests: { cpu: 50m, memory: 64Mi }
+                limits: { memory: {{ add 256 (int64 .Values.sizing.dataMi) }}Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: [ALL] }
+              volumeMounts:
+                - { name: scratch, mountPath: /scratch }
+                - { name: restore-identity, mountPath: /restore-identity, readOnly: true }
+                {{- if .Values.backup.caSecret }}
+                - { name: backup-ca, mountPath: /backup-ca, readOnly: true }
+                {{- end }}
+          volumes:
+            - name: scratch
+              emptyDir: { sizeLimit: {{ int64 .Values.backup.verify.scratchMi }}Mi }
+            - name: restore-identity
+              secret: { secretName: {{ .Values.restore.identitySecret }}, defaultMode: 0440, items: [{ key: identity, path: identity }] }
+            {{- if .Values.backup.caSecret }}
+            - name: backup-ca
+              secret: { secretName: {{ .Values.backup.caSecret }}, defaultMode: 0440, items: [{ key: ca.crt, path: ca.crt }] }
+            {{- end }}
+{{- end }}

@@ -107,6 +107,8 @@ export interface Stats { collections: number; docs: number; vectors: number; cac
 
 export declare class Store {
   static open(dir: string, options?: OpenOptions): Store;
+  /** A picture of the directory for reading, beside the process that writes it (no lock, no file changed): what the writer had at the open; every write throws. */
+  static openReadOnly(dir: string): Store;
   /** Throws KURWA_CONFLICT when a record would take a unique key another live record holds (nothing is written). */
   put(coll: string, records: RecordIn | RecordIn[]): void;
   get(coll: string, id: number): RecordOut | undefined;
@@ -138,6 +140,9 @@ export declare class Store {
   ids(coll: string): number[];
   list(coll: string, q: ListQuery): number[];
   search(coll: string, q: Query): Hit[];
+  /** The context pack (ADR 0006): must-haves first, then the sources fused by rank with a weight per scope class,
+   *  near-duplicates dropped (cosine, or SimHash without vectors), MMR order, greedy within `budget` tokens. */
+  pack(q: PackQuery): Pack;
   loadEmbedder(dir: string): number;
   embed(text: string): Float32Array;
   /** Give memory back after a bulk load: the model's resident pages, and free heap. */
@@ -186,3 +191,65 @@ export declare class Store {
 }
 /** The place of a key in a key set: SHA-256's first 32 hex digits (what `setScan` gives). */
 export declare function setKeyHash(key: string): string;
+
+/** A read mode of a cluster call: through the leader's read index (default), the leader's lease, or this replica's
+ *  data when it heard from the leader within `ms` (stale:500). */
+export type ReadMode = 'linearizable' | 'lease' | `stale:${number}`;
+export interface Lease { ok: boolean; fence: number; owner: string; exp: number }
+type Async<T> = { [K in keyof T]: T[K] extends (...a: infer A) => infer R ? (...a: A) => Promise<Awaited<R>> : T[K] };
+/** The methods of `Store` as promises, over an embedded directory or a cluster (ADR 0016). */
+export type AsyncStore = Async<Omit<Store, 'loadEmbedder' | 'embed' | 'chainImport' | 'chainImportMany' | 'setMemory' | 'chainReadNative'>> & {
+  migrate(name: string, version: number, fn: (s: AsyncStore) => TxnOp[] | { ops: TxnOp[]; conds?: TxnCond[] } | Promise<TxnOp[] | { ops: TxnOp[]; conds?: TxnCond[] }>): Promise<boolean>;
+  /** A side effect done at most once: true the first time `key` is marked in `set`. */
+  effectOnce(set: string, key: string, ttlMs?: number): Promise<boolean>;
+};
+export interface ClusterStore extends AsyncStore {
+  /** Any server method with an explicit read mode for this call. */
+  call(method: string, args?: unknown[], read?: ReadMode): Promise<unknown>;
+  leaseAcquire(key: string, owner: string, ttlMs: number): Promise<Lease>;
+  leaseRenew(key: string, owner: string, fence: number, ttlMs: number): Promise<Lease>;
+  leaseRelease(key: string, owner: string, fence: number): Promise<Lease>;
+  lease(key: string): Promise<{ owner: string; fence: number; exp: number } | undefined>;
+  /** Run a write only while the lease is held with this fence; otherwise it fails with KURWA_FENCED. */
+  fenced(lease: { key: string; owner: string; fence: number }, method: string, ...args: unknown[]): Promise<unknown>;
+  /** The cluster as this replica sees it; `lastBackup` once a scheduled backup ran (README, "Backups"). */
+  clusterStatus(): Promise<{ lastBackup?: BackupRecord; [k: string]: unknown }>;
+  /** The events after `since`; `waitMs` (≤ 30 000) waits for the first one. */
+  changes(since?: number, filter?: ChangeFilter, waitMs?: number): Promise<ChangesPage>;
+  /** Follow the feed from `o.since` (default: now); `onEvents` is awaited before the next pull. */
+  watch(filter: ChangeFilter | undefined, onEvents: (events: ChangeEvent[], next: number) => unknown, o?: { since?: number; waitMs?: number }): Watch;
+}
+export type Filters = Query["filters"];
+export type PackClass = 'task' | 'own' | 'ancestor' | 'dependency';
+export interface PackSource { coll: string; kind?: string; text?: boolean; vector?: boolean; external?: number[]; filters?: Filters; k?: number; share?: number }
+export interface PackQuery {
+  text?: string; vector?: number[] | Float32Array; budget?: number;
+  /** node value → class; none: every record, class own */
+  scope?: Record<string, PackClass>; nodeField?: string;
+  must?: { coll: string; kind?: string; filters?: Filters; limit?: number }[];
+  sources?: PackSource[];
+  classWeights?: Partial<Record<PackClass, number>>; classCaps?: Partial<Record<PackClass, number>>;
+  dedupeCos?: number; dedupeBits?: number; mmrLambda?: number;
+  /** an integer field with the item's tokens (default "tokens"; null: none), else text characters / 4 */
+  tokensField?: string | null; defaultTokens?: number;
+}
+export interface PackItem { coll: string; id: number; kind: string; node: string; class: PackClass; why: 'must' | 'text' | 'vector' | 'external' | 'fused'; score: number; tokens: number; version: number }
+export interface Pack { items: PackItem[]; tokens: number; budget: number; dropped: number; dups: { coll: string; id: number; dupOfColl: string; dupOf: number }[]; over: boolean; hash: string }
+/** Mutual TLS of a cluster client: PEM text, Buffers or file paths (files are read again for each new connection),
+ *  or `dir` with ca.crt, tls.crt and tls.key (a mounted TLS Secret). `servername`: the name the replicas'
+ *  certificate must carry (default: the host of the address). */
+export interface ClusterTls { ca?: string | Buffer; cert?: string | Buffer; key?: string | Buffer; servername?: string; dir?: string }
+export interface OpenTarget extends OpenOptions { dir?: string; cluster?: string[] | string; read?: ReadMode; timeoutMs?: number; retryMs?: number; tls?: ClusterTls; token?: string }
+/** The change feed of a cluster: what was written (kind, collection or key, record id), never values. */
+export interface ChangeEvent { pos: number; at: number; kind: string; name: string; id?: number }
+export interface ChangesPage { events: ChangeEvent[]; next: number; head: number; truncated?: number }
+export interface ChangeFilter { colls?: string[]; prefixes?: string[]; kinds?: string[]; limit?: number }
+export interface Watch { readonly position: number | null; close(): void; done: Promise<void> }
+/** What the cluster client supports beyond the embedded calls: 'tls', 'token', 'setScan', 'setDrop',
+ *  'chainCheckpoint' (on a cluster: signed with the replicas' keys by `keyId`, no `key`), 'changes',
+ *  'lastBackup' (in `clusterStatus()`), 'pack'. */
+export interface BackupRecord { at: number; target: string; bytes: number; index: number; by: number; ok: boolean; error?: string | null; lastOkAt: number }
+export declare const clusterFeatures: readonly string[];
+/** `open({ dir })`: the embedded store; `open({ cluster: ['host:7700', ...] })`: a cluster. The same methods, as promises. */
+export declare function open(target: OpenTarget & { cluster: string[] | string }): Promise<ClusterStore>;
+export declare function open(target: string | OpenTarget): Promise<AsyncStore>;
