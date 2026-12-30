@@ -65,8 +65,19 @@ impl<W: Write> Write for HashW<W> {
 /// Write the store files of `dir` and `meta` (the replica's Raft state as JSON) as a bundle at `out`. Returns its
 /// size.
 pub fn pack(dir: &Path, meta: &[u8], out: &Path) -> std::io::Result<u64> {
+    let mut files = Vec::new();
+    for p in store_files(dir)? {
+        let len = std::fs::metadata(&p).map_err(|e| io(&p, e))?.len();
+        files.push((p.file_name().unwrap().to_string_lossy().to_string(), len));
+    }
+    pack_files(dir, &files, meta, out)
+}
+
+/// Write `files` of `dir` (name, the length to take of it: a point-in-time copy, `kurwa_core::Store::link_files`)
+/// and `meta` as a bundle at `out`, synced. Returns its size.
+pub fn pack_files(dir: &Path, files: &[(String, u64)], meta: &[u8], out: &Path) -> std::io::Result<u64> {
     let tmp = out.with_extension("tmp");
-    let n = {
+    let r = (|| {
         let f = File::create(&tmp).map_err(|e| io(&tmp, e))?;
         let mut w = HashW { w: BufWriter::with_capacity(1 << 20, f), h: Sha256::new(), n: 0 };
         w.write_all(MAGIC)?;
@@ -77,14 +88,13 @@ pub fn pack(dir: &Path, meta: &[u8], out: &Path) -> std::io::Result<u64> {
         };
         entry(&mut w, META, meta.len() as u64)?;
         w.write_all(meta)?;
-        for p in store_files(dir)? {
-            let name = p.file_name().unwrap().to_string_lossy().to_string();
+        for (name, len) in files {
+            let p = dir.join(name);
             let mut f = File::open(&p).map_err(|e| io(&p, e))?;
-            let len = f.metadata()?.len();
-            entry(&mut w, &name, len)?;
-            let copied = std::io::copy(&mut (&mut f).take(len), &mut w)?;
-            if copied != len {
-                return Err(std::io::Error::other(format!("{}: changed while it was packed", p.display())));
+            entry(&mut w, name, *len)?;
+            let copied = std::io::copy(&mut (&mut f).take(*len), &mut w)?;
+            if copied != *len {
+                return Err(std::io::Error::other(format!("{}: shorter than {len} bytes while it was packed", p.display())));
             }
         }
         entry(&mut w, "", 0)?;
@@ -93,7 +103,14 @@ pub fn pack(dir: &Path, meta: &[u8], out: &Path) -> std::io::Result<u64> {
         bw.write_all(&h)?;
         bw.flush()?;
         bw.get_ref().sync_all()?;
-        n + 32
+        Ok(n + 32)
+    })();
+    let n = match r {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
     };
     std::fs::rename(&tmp, out).map_err(|e| io(out, e))?;
     sync_dir(out.parent().unwrap_or(Path::new(".")))?;

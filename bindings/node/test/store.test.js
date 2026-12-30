@@ -437,3 +437,20 @@ test('vector index: binary pre-filter past its line, exact on request, options, 
   s.close();
   rmSync(d, { recursive: true });
 });
+
+test('backup: a checked copy beside the writer; isLocked', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kurwa-bk-'));
+  const into = join(mkdtempSync(join(tmpdir(), 'kurwa-bk-')), 'copy');
+  const s = Store.open(dir, { durability: 'always' });
+  s.txn([{ put: 'a', record: { id: 1, body: '{"n":1}' } }, { chain: 'audit', row: { at: 1, actor: 'x', kind: 'k', data: '{}' } }], []);
+  assert.equal(Store.isLocked(dir), true);
+  const r = Store.backup(dir, into);
+  assert.deepEqual([r.records, r.chains, r.chainRows], [1, 1, 1]);
+  assert.ok(r.files.length >= 2 && r.bytes > 0 && !r.files.includes('LOCK'));
+  assert.throws(() => Store.backup(dir, into), /not empty/);
+  s.close();
+  assert.equal(Store.isLocked(dir), false);
+  const c = Store.open(into);
+  assert.deepEqual(c.getJson('a', [1]), [{ n: 1 }]);
+  c.close();
+});

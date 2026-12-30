@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use openraft::async_runtime::watch::WatchReceiver as _;
@@ -93,11 +93,15 @@ pub struct Tuning {
     pub heartbeat_ms: u64,
     pub election_min_ms: u64,
     pub election_max_ms: u64,
-    /// A snapshot after this many entries since the last one.
+    /// A snapshot after this many entries since the last one. The replicas take theirs at different log indexes
+    /// (`snapshot_due`): replica k of n at `k * snapshot_every / n` past every multiple of it.
     pub snapshot_every: u64,
     /// ... or once the log after the last snapshot holds this many bytes: a restart applies that part of the log
-    /// again in one batch, so this bounds the memory of a reopen (0: by entries only).
+    /// again in one batch, so this bounds the memory of a reopen (0: by entries only). Replica k of n waits for
+    /// `(1 + k / 2n)` times this, so that they spread.
     pub snapshot_bytes: u64,
+    /// When a snapshot build compacts the store first (the one part of a build that holds the state machine's lock).
+    pub compaction: crate::sm::Compaction,
     /// Entries kept in the log after a snapshot (a lagging follower catches up from the log).
     pub keep_after_snapshot: u64,
     pub write_timeout: Duration,
@@ -121,6 +125,7 @@ impl Default for Tuning {
             // the store's own log of a replica is folded at every Raft snapshot (by entries or by bytes, above);
             // this only bounds it if no snapshot comes
             compact_bytes: 128 << 20,
+            compaction: crate::sm::Compaction::default(),
             ckpt_keys: None,
         }
     }
@@ -137,6 +142,20 @@ pub struct RaftNode {
     pub clock: Clock,
     pub tuning: Tuning,
     last_stamp: AtomicI64,
+    stopped: AtomicBool,
+}
+
+/// The next log index at which replica `rank` of `members` takes a snapshot, after its last one at `last`: past
+/// every multiple of `every` by `rank * every / members`, so no two replicas snapshot at the same index (and a
+/// replica that installed a leader's snapshot falls back into its own place).
+pub fn snapshot_due(last: u64, every: u64, rank: u64, members: u64) -> u64 {
+    let every = every.max(1);
+    let off = every * rank.min(members.saturating_sub(1)) / members.max(1);
+    if last < off {
+        off.max(1)
+    } else {
+        off + ((last - off) / every + 1) * every
+    }
 }
 
 pub fn system_clock() -> Clock {
@@ -155,7 +174,8 @@ impl RaftNode {
             heartbeat_interval: tuning.heartbeat_ms,
             election_timeout_min: tuning.election_min_ms,
             election_timeout_max: tuning.election_max_ms,
-            snapshot_policy: SnapshotPolicy::LogsSinceLast(tuning.snapshot_every),
+            // by entries and by bytes in `snapshots` below, at an index of this replica's own
+            snapshot_policy: SnapshotPolicy::Never,
             max_in_snapshot_log_to_keep: tuning.keep_after_snapshot,
             install_snapshot_timeout: 30_000,
             enable_local_lease_read: Some(tuning.lease_reads),
@@ -164,7 +184,57 @@ impl RaftNode {
         };
         let cfg = Arc::new(cfg.validate().map_err(|e| std::io::Error::other(e.to_string()))?);
         let raft = Raft::new(id, cfg, Factory { t: transport, from: id }, log.clone(), sm.clone()).await.map_err(|e| std::io::Error::other(e.to_string()))?;
-        Ok(Arc::new(RaftNode { id, raft, sm, log, clock, tuning, last_stamp: AtomicI64::new(0) }))
+        sm.set_compaction(tuning.compaction);
+        let node = Arc::new(RaftNode { id, raft, sm, log, clock, tuning, last_stamp: AtomicI64::new(0), stopped: AtomicBool::new(false) });
+        tokio::spawn(Self::snapshots(Arc::downgrade(&node)));
+        Ok(node)
+    }
+
+    /// Ask for a snapshot when one is due: by entries at this replica's own indexes (`snapshot_due`), or by the bytes
+    /// of the log after the last one. Also tells the state machine whether this replica leads.
+    async fn snapshots(me: Weak<RaftNode>) {
+        let mut asked: Option<(u64, tokio::time::Instant)> = None;
+        let Some(mut rx) = me.upgrade().map(|n| n.raft.metrics()) else { return };
+        loop {
+            // at every change of the metrics (an apply), or every 100 ms
+            if let Ok(Err(_)) = tokio::time::timeout(Duration::from_millis(100), rx.changed()).await {
+                return;
+            }
+            let Some(n) = me.upgrade() else { return };
+            if n.stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            let m = n.raft.metrics().borrow_watched().clone();
+            if m.running_state.is_err() {
+                return;
+            }
+            n.sm.sh.leader.store(m.state == ServerState::Leader, Ordering::Relaxed);
+            let snap = m.snapshot.as_ref().map_or(0, |l| l.index);
+            let applied = m.last_applied.as_ref().map_or(0, |l| l.index);
+            // one request at a time: wait for the snapshot asked for (or 60 s) before asking again
+            if let Some((at, when)) = asked {
+                if snap <= at && when.elapsed() < Duration::from_secs(60) {
+                    continue;
+                }
+                asked = None;
+            }
+            if applied <= snap {
+                continue;
+            }
+            let mut ids: Vec<NodeId> = m.membership_config.membership().nodes().map(|(i, _)| *i).collect();
+            ids.sort();
+            let members = ids.len().max(1) as u64;
+            let rank = ids.iter().position(|i| *i == n.id).unwrap_or(0) as u64;
+            let by_entries = n.tuning.snapshot_every > 0 && applied >= snapshot_due(snap, n.tuning.snapshot_every, rank, members);
+            let limit = n.tuning.snapshot_bytes;
+            let by_bytes = limit > 0 && n.log.bytes_after(snap.min(applied)) > limit + limit * rank / (2 * members);
+            if by_entries || by_bytes {
+                asked = Some((snap, tokio::time::Instant::now()));
+                if let Err(e) = n.snapshot_now().await {
+                    eprintln!("kurwa-server {}: snapshot: {e}", n.id);
+                }
+            }
+        }
     }
 
     /// Make this node a one-voter cluster (ordinal 0 of a new cluster, or `cluster init`).
@@ -237,6 +307,7 @@ impl RaftNode {
 
     /// Stop the Raft node and close the store.
     pub async fn shutdown(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
         let _ = self.raft.shutdown().await;
         self.sm.close();
     }

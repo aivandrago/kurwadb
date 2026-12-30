@@ -12,6 +12,7 @@
 //! returned to the caller and the store refuses further writes until it is opened again; it never reads as "absent".
 //! One process per directory (an exclusive lock); state is in memory, so reads take no I/O.
 
+pub mod backup;
 pub mod chain;
 pub mod codes;
 #[cfg(feature = "embed")]
@@ -724,6 +725,9 @@ struct Inner {
     atoms: Atoms,
     /// When collections get a vector graph (ADR 0020), for every collection.
     vopts: vector::IndexOptions,
+    /// A write compacts once the bodies of `cold_bodies` collections in memory pass the cold delta (see
+    /// `Store::set_auto_compact`).
+    auto_compact: bool,
 }
 
 /// An immutable file of record bodies written at a compaction (`bodies-<gen>.seg`: magic `KBS1`, the generation,
@@ -1089,7 +1093,7 @@ impl Inner {
                 self.group_dirty = true;
             }
         }
-        if self.wal.as_ref().map_or(0, |w| w.len) > self.opts.compact_bytes || self.cold_ram > COLD_DELTA.load(Ordering::Relaxed) {
+        if self.wal.as_ref().map_or(0, |w| w.len) > self.opts.compact_bytes || (self.auto_compact && self.cold_ram > COLD_DELTA.load(Ordering::Relaxed)) {
             self.compact()?;
         }
         Ok(wake)
@@ -1359,11 +1363,16 @@ impl Inner {
     }
 
     /// Write the whole state as a snapshot of the next generation and start an empty log for it.
+    ///
+    /// A replica (`Durability::Replicated`) writes the files without a sync: its directory is rebuilt from its last
+    /// snapshot bundle on every open, never trusted as it is, so a sync would only hold the store's lock longer.
     fn compact(&mut self) -> Result<(), Error> {
         self.check()?;
         let now = now_ms();
         self.purge_expired(now);
         let gen = self.gen + 1;
+        let durable = self.opts.durability != Durability::Replicated;
+        let sync_dir = |d: &Path| if durable { log::sync_dir(d) } else { Ok(()) };
         let res = (|| {
             // the body segment and the new log first, then the snapshot that names them: a crash in between leaves
             // the old pair valid (the new files are leftovers, removed at the next open)
@@ -1381,10 +1390,12 @@ impl Inner {
             })?;
             let seg = match (layout.seg, seg_file) {
                 (Some((len, crc)), Some(sf)) => {
-                    sf.sync_all().map_err(|e| Error::io(&seg_tmp, e))?;
+                    if durable {
+                        sf.sync_all().map_err(|e| Error::io(&seg_tmp, e))?;
+                    }
                     drop(sf);
                     std::fs::rename(&seg_tmp, &seg_path).map_err(|e| Error::io(&seg_path, e))?;
-                    log::sync_dir(&self.dir)?;
+                    sync_dir(&self.dir)?;
                     Some(open_seg(&seg_path, gen, len, crc)?)
                 }
                 _ => None,
@@ -1392,12 +1403,14 @@ impl Inner {
             let new_wal = self.dir.join(wal_name(gen));
             let _ = std::fs::remove_file(&new_wal);
             let (l, _) = log::Log::open(&new_wal, |_, _| Ok(()))?;
-            log::sync_dir(&self.dir)?;
+            sync_dir(&self.dir)?;
             let f = out.into_inner().map_err(|e| Error::io(&snap_tmp, e.into_error()))?;
-            f.sync_all().map_err(|e| Error::io(&snap_tmp, e))?;
+            if durable {
+                f.sync_all().map_err(|e| Error::io(&snap_tmp, e))?;
+            }
             drop(f);
             std::fs::rename(&snap_tmp, &snap_path).map_err(|e| Error::io(&snap_path, e))?;
-            log::sync_dir(&self.dir)?;
+            sync_dir(&self.dir)?;
             Ok::<_, Error>((l, seg, layout.locs))
         })();
         match res {
@@ -1769,6 +1782,7 @@ impl Store {
             cold_ram: 0,
             atoms: Atoms::default(),
             vopts: vector::IndexOptions::default(),
+            auto_compact: true,
         };
         // snapshot
         let sp = dir.join("snapshot");
@@ -2563,6 +2577,62 @@ impl Store {
 
     pub fn compact(&self) -> Result<(), Error> {
         self.lock().compact()
+    }
+
+    /// Whether a write compacts the store once the bodies of `cold_bodies` collections held in memory pass the cold
+    /// delta (on by default). A cluster replica turns it off and compacts on its own schedule, so that its replicas
+    /// do not all compact at the same command; the log size limit (`Options::compact_bytes`) still applies.
+    pub fn set_auto_compact(&self, on: bool) {
+        self.lock().auto_compact = on;
+    }
+
+    /// A point-in-time copy of the store's files, made in about the time of a few hard links: every file is linked
+    /// into `into` (an existing empty directory on the same file system) and returned with its length now. The logs
+    /// (the store's log, chain files, checkpoints) are only appended to, and every other file is replaced by a
+    /// rename, never written in place, so the first `len` bytes of each link stay as they are while the store goes
+    /// on writing and compacting. Read them, then remove the directory.
+    pub fn link_files(&self, into: &Path) -> Result<Vec<(String, u64)>, Error> {
+        let mut g = self.lock();
+        g.check()?;
+        let dir = g.dir.clone();
+        let mut names = Vec::new();
+        for e in std::fs::read_dir(&dir).map_err(|e| Error::io(&dir, e))? {
+            let e = e.map_err(|e| Error::io(&dir, e))?;
+            if !e.file_type().map_err(|x| Error::io(&e.path(), x))?.is_file() {
+                continue;
+            }
+            let n = e.file_name().to_string_lossy().to_string();
+            if n == "LOCK" || n.starts_with('.') || n.ends_with(".tmp") {
+                continue;
+            }
+            names.push(n);
+        }
+        names.sort();
+        // a chain not opened yet is opened now: its file may hold zeros after its last row that a later append fills
+        for n in &names {
+            if let Some(c) = n.strip_prefix("chain-").and_then(|x| x.strip_suffix(".log")) {
+                g.chain(c)?;
+            }
+        }
+        let mut lens: HashMap<PathBuf, u64> = HashMap::new();
+        if let Some(w) = &g.wal {
+            lens.insert(w.path.clone(), w.len);
+        }
+        for c in g.chains.values() {
+            lens.extend(c.files());
+        }
+        let mut out = Vec::with_capacity(names.len());
+        for n in names {
+            let p = dir.join(&n);
+            let to = into.join(&n);
+            std::fs::hard_link(&p, &to).map_err(|e| Error::io(&to, e))?;
+            let len = match lens.get(&p) {
+                Some(l) => *l,
+                None => std::fs::metadata(&to).map_err(|e| Error::io(&to, e))?.len(),
+            };
+            out.push((n, len));
+        }
+        Ok(out)
     }
 
     /// When collections get a vector graph and its parameters (ADR 0020), for every collection of this store, now

@@ -10,8 +10,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::Instant;
 
 use futures_util::StreamExt;
 use kurwa_core as k;
@@ -27,6 +28,44 @@ use crate::types::{Kc, LogId, Snapshot, SnapshotMeta, StoredMembership};
 pub const DEDUP_WINDOW_MS: i64 = 10 * 60 * 1000;
 /// At most this many results are kept for retries.
 pub const DEDUP_MAX: usize = 100_000;
+
+/// When a snapshot build also compacts the store (`Compaction`): a leader waits for this many times the limits, so
+/// that it is rarely the replica that stops to compact (its followers compact at their own snapshots).
+pub const LEADER_COMPACT_FACTOR: u64 = 4;
+
+/// When a snapshot build compacts the store first (the compaction holds the state machine's lock; the rest of a
+/// build does not): once the store's own log or the bodies of `cold_bodies` collections held in memory pass these.
+#[derive(Clone, Copy, Debug)]
+pub struct Compaction {
+    pub log_bytes: u64,
+    pub cold_bytes: u64,
+}
+
+impl Default for Compaction {
+    fn default() -> Self {
+        Compaction { log_bytes: 16 << 20, cold_bytes: 4 << 20 }
+    }
+}
+
+/// What snapshot builds cost (the server's /metrics): durations in microseconds.
+#[derive(Default)]
+pub struct SnapStats {
+    /// The last build, start to end (the bundle written and synced).
+    pub last_us: AtomicU64,
+    pub total_us: AtomicU64,
+    /// How long the last build held the state machine's lock (reads and applies wait for it), and the longest.
+    pub lock_last_us: AtomicU64,
+    pub lock_max_us: AtomicU64,
+    /// Compactions run by builds, the last one's duration and the longest.
+    pub compactions: AtomicU64,
+    pub compact_last_us: AtomicU64,
+    pub compact_max_us: AtomicU64,
+    pub last_bytes: AtomicU64,
+}
+
+fn us(t: Instant) -> u64 {
+    t.elapsed().as_micros() as u64
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lease {
@@ -82,6 +121,13 @@ pub struct Shared {
     /// Fault injection (the simulation tests): the next snapshot install stops half way, after the replica's store
     /// files are removed and before the snapshot is unpacked, as a process killed there would.
     pub fail_install: std::sync::atomic::AtomicBool,
+    /// This replica leads (set by the consensus layer): its builds compact only past `LEADER_COMPACT_FACTOR` times
+    /// the limits.
+    pub leader: AtomicBool,
+    compaction: Mutex<Compaction>,
+    pub snap: SnapStats,
+    /// Point-in-time copies in progress get their own directories.
+    stage_seq: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -338,6 +384,9 @@ impl StateMachine {
             let p = e?.path();
             if p.extension().is_some_and(|x| x == "tmp") || p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("incoming-")) {
                 let _ = std::fs::remove_file(&p);
+            } else if p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("stage-")) {
+                // the links of a build that did not finish
+                let _ = std::fs::remove_dir_all(&p);
             }
         }
         let mut chosen: Option<(u64, PathBuf, Meta)> = None;
@@ -378,7 +427,7 @@ impl StateMachine {
             meta.active_version = 1;
         }
         let opts = k::Options { durability: k::Durability::Replicated, ..opts };
-        let store = k::Store::open(dir, opts.clone()).map_err(ioe)?;
+        let store = open_store(dir, &opts)?;
         let sh = Arc::new(Shared {
             dir: dir.to_path_buf(),
             st: Mutex::new(State { store: Some(store), meta: Meta::default(), dedup: BTreeMap::new(), dedup_q: VecDeque::new(), current, ckpt_keys: None }),
@@ -392,6 +441,10 @@ impl StateMachine {
             keep_bundles: 2,
             model: Mutex::new(None),
             fail_install: std::sync::atomic::AtomicBool::new(false),
+            leader: AtomicBool::new(false),
+            compaction: Mutex::new(Compaction::default()),
+            snap: SnapStats::default(),
+            stage_seq: AtomicU64::new(0),
         });
         sh.lock().load_meta(meta);
         Ok(StateMachine { sh })
@@ -460,39 +513,115 @@ impl StateMachine {
         self.sh.lock().saved_meta()
     }
 
+    /// When snapshot builds compact the store first.
+    pub fn set_compaction(&self, c: Compaction) {
+        *self.sh.compaction.lock().unwrap_or_else(|p| p.into_inner()) = c;
+    }
+
     /// Write a snapshot bundle of the replica as it is now to `out` (a backup: taken on a follower, ADR 0016 §6).
     pub fn backup(&self, out: &Path) -> std::io::Result<Meta> {
-        let g = self.sh.lock();
-        let store = g.store()?;
-        k::with_clock(g.meta.last_at.max(1), || store.compact()).map_err(ioe)?;
-        let m = g.saved_meta();
-        bundle::pack(&self.sh.dir, &serde_json::to_vec(&m).map_err(ioe)?, out)?;
+        let (m, _) = self.bundle_to(|_| out.to_path_buf())?;
         Ok(m)
     }
 
-    fn build(&self) -> std::io::Result<Snapshot> {
-        let mut g = self.sh.lock();
-        let store = g.store()?;
-        k::with_clock(g.meta.last_at.max(1), || store.compact()).map_err(ioe)?;
-        let m = g.saved_meta();
-        let idx = m.last_applied.as_ref().map_or(0, |l| l.index);
+    /// A bundle of the replica as it is now. Under the state machine's lock only what a consistent point needs: a
+    /// compaction if one is due (`Compaction`), the replica's meta and hard links of the store's files with their
+    /// lengths (`Store::link_files`). The bundle is written from the links after the lock is released, so reads and
+    /// applies go on while it is packed and synced.
+    fn bundle_to(&self, out: impl FnOnce(u64) -> PathBuf) -> std::io::Result<(Meta, PathBuf)> {
+        let t0 = Instant::now();
         let raft = self.sh.dir.join("raft");
-        let path = raft.join(bundle_name(idx));
-        bundle::pack(&self.sh.dir, &serde_json::to_vec(&m).map_err(ioe)?, &path)?;
+        let stage = raft.join(format!("stage-{}-{}", std::process::id(), self.sh.stage_seq.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage)?;
+        let res = (|| {
+            let (m, files) = {
+                let g = self.sh.lock();
+                let tl = Instant::now();
+                let r = (|| {
+                    let store = g.store()?;
+                    let c = *self.sh.compaction.lock().unwrap_or_else(|p| p.into_inner());
+                    let f = if self.sh.leader.load(Ordering::Relaxed) { LEADER_COMPACT_FACTOR } else { 1 };
+                    let st = store.stats();
+                    if st.wal_bytes > c.log_bytes.saturating_mul(f) || st.cold_ram_bytes > c.cold_bytes.saturating_mul(f) {
+                        let tc = Instant::now();
+                        k::with_clock(g.meta.last_at.max(1), || store.compact()).map_err(ioe)?;
+                        let d = us(tc);
+                        self.sh.snap.compactions.fetch_add(1, Ordering::Relaxed);
+                        self.sh.snap.compact_last_us.store(d, Ordering::Relaxed);
+                        self.sh.snap.compact_max_us.fetch_max(d, Ordering::Relaxed);
+                    }
+                    let files = store.link_files(&stage).map_err(ioe)?;
+                    Ok::<_, std::io::Error>((g.saved_meta(), files))
+                })();
+                drop(g);
+                let d = us(tl);
+                self.sh.snap.lock_last_us.store(d, Ordering::Relaxed);
+                self.sh.snap.lock_max_us.fetch_max(d, Ordering::Relaxed);
+                r?
+            };
+            let idx = m.last_applied.as_ref().map_or(0, |l| l.index);
+            let path = out(idx);
+            let n = bundle::pack_files(&stage, &files, &serde_json::to_vec(&m).map_err(ioe)?, &path)?;
+            self.sh.snap.last_bytes.store(n, Ordering::Relaxed);
+            Ok((m, path))
+        })();
+        let _ = std::fs::remove_dir_all(&stage);
+        let d = us(t0);
+        self.sh.snap.last_us.store(d, Ordering::Relaxed);
+        self.sh.snap.total_us.fetch_add(d, Ordering::Relaxed);
+        res
+    }
+
+    fn build(&self) -> std::io::Result<Snapshot> {
+        let raft = self.sh.dir.join("raft");
+        let (m, path) = self.bundle_to(|idx| raft.join(bundle_name(idx)))?;
         let meta = SnapshotMeta { last_log_id: m.last_applied, last_membership: m.membership.clone() };
-        g.current = Some((meta.clone(), path.clone()));
-        drop(g);
+        {
+            let mut g = self.sh.lock();
+            // a snapshot installed from the leader while this one was packed is newer: it stays the current one
+            let newer = g.current.as_ref().is_some_and(|(c, _)| c.last_log_id.as_ref().map_or(0, |l| l.index) > meta.last_log_id.as_ref().map_or(0, |l| l.index));
+            if !newer {
+                g.current = Some((meta.clone(), path.clone()));
+            }
+        }
         self.sh.built.fetch_add(1, Ordering::Relaxed);
         for (_, p) in bundles(&raft)?.into_iter().skip(self.sh.keep_bundles) {
             let _ = std::fs::remove_file(p);
+        }
+        // the build's buffers and the compaction's garbage back to the system (glibc keeps freed heap otherwise)
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // Safety: malloc_trim only returns free heap pages to the system.
+        unsafe {
+            libc::malloc_trim(0);
         }
         Ok(Snapshot { meta, snapshot: SnapFile { path } })
     }
 }
 
+/// Open the store of a replica: it compacts on the replica's schedule (snapshot builds), not at a write.
+fn open_store(dir: &Path, opts: &k::Options) -> std::io::Result<k::Store> {
+    let s = k::Store::open(dir, opts.clone()).map_err(ioe)?;
+    s.set_auto_compact(false);
+    Ok(s)
+}
+
 impl Shared {
+    /// The state's lock. Taken on the async runtime's threads too (reads, applies): when it is held (an apply, a
+    /// compaction) the wait is moved off the worker thread, so the runtime's other tasks (heartbeats, probes) go on.
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.st.lock().unwrap_or_else(|p| p.into_inner())
+        match self.st.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let multi = tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+                if multi {
+                    tokio::task::block_in_place(|| self.st.lock().unwrap_or_else(|p| p.into_inner()))
+                } else {
+                    self.st.lock().unwrap_or_else(|p| p.into_inner())
+                }
+            }
+        }
     }
 }
 
@@ -590,7 +719,7 @@ impl StateMachine {
             return Err(std::io::Error::other("snapshot install stopped half way (injected)"));
         }
         bundle::unpack(&dest, &dir)?;
-        let store = k::Store::open(&dir, self.sh.opts.clone()).map_err(ioe)?;
+        let store = open_store(&dir, &self.sh.opts)?;
         if let Err(e) = verify_chains(&dir, &store) {
             drop(store);
             let _ = std::fs::remove_file(&dest);

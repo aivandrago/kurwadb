@@ -22,7 +22,8 @@ just starts. A member whose volume was lost is refused (its old vote could count
 
 Flags (each also `KURWA_<FLAG>` in the environment): `--read linearizable|lease|stale:MS` (the default read mode,
 linearizable), `--lease-reads` (off by default: lease reads trust bounded clock drift), `--heartbeat-ms 250`,
-`--election-ms 1000-2000`, `--snapshot-every 10000`, `--keep-after-snapshot 10000`, `--write-timeout-ms 5000`,
+`--election-ms 1000-2000`, `--snapshot-every 10000`, `--snapshot-bytes 33554432`, `--keep-after-snapshot 10000`,
+`--compact-log-bytes 16777216 --compact-cold-bytes 4194304` (see "Snapshots" below), `--write-timeout-ms 5000`,
 `--model DIR` (an embedding model: the leader resolves `embed: true` records into vectors before it proposes them),
 `--threads 2`; backups: `--backup-to s3://BUCKET/PREFIX --backup-recipients FILE --backup-every-s 3600
 --backup-keep 48 --backup-keep-daily 0 --backup-keep-weekly 0` (deploy/kurwa-cluster/README.md, "Backups"). `KURWA_ADMIN_TOKEN` (environment only): admin calls need `authorization: Bearer <token>`.
@@ -48,6 +49,24 @@ backup: the base is a bundle outside the log, so the first replica puts it into 
 before anyone may join. `force-new` is for a quorum lost for good: the state one replica applied (its snapshot
 and the entries it knew were committed) becomes a new cluster. The Kubernetes runbook is in
 `deploy/kurwa-cluster/README.md`.
+
+## Snapshots
+
+A replica snapshots its state into a bundle (`raft/snap-<index>.bundle`) every `--snapshot-every` entries, or
+sooner once the log after its last snapshot holds `--snapshot-bytes`, and drops the log before it. The replicas
+take theirs at different log indexes: replica k of n (by id among the members) at `k * snapshot-every / n` past
+every multiple of `snapshot-every`, and waits for `(1 + k / 2n)` times `--snapshot-bytes`.
+
+A build holds the state machine's lock (which reads and applies take) only for a consistent point: hard links of
+the store's files and their lengths, the replica's meta, and a compaction of the store when one is due (its log
+past `--compact-log-bytes`, or bodies of `cold_bodies` collections in memory past `--compact-cold-bytes`; a leader
+waits for four times these). The bundle is packed and synced from the links after the lock is released, so reads
+and writes go on meanwhile (`tests/snapshot_latency.rs`). A replica's store never compacts at a write below the
+store's own log limit, and its compactions do not sync: the directory is rebuilt from the bundle on every start.
+`/metrics`: `kurwa_snapshot_build_last_seconds`, `kurwa_snapshot_lock_hold_last_seconds`,
+`kurwa_snapshot_lock_hold_max_seconds`, `kurwa_snapshot_compactions_total`, `kurwa_snapshot_compaction_last_seconds`,
+`kurwa_snapshot_compaction_max_seconds`, and the resident memory split into `kurwa_process_resident_anon_bytes`
+(heap) and `kurwa_process_resident_file_bytes` (mapped files the kernel can drop).
 
 ## The wire
 
@@ -92,5 +111,7 @@ embedder (`--model` on the server instead), chain import and checkpoints, `setSc
 * `tests/sim.rs`: 3 and 5 replicas under partitions, crashes, loss, delay and clock skew on a simulated network
   (`KURWA_SIM_SEEDS=N`).
 * `tests/storage.rs`: openraft's storage suite and the snapshot, lease and determinism checks.
+* `tests/snapshot_latency.rs`: reads and writes answer within 200 ms while a large snapshot builds; replicas
+  snapshot at different indexes.
 * `tests/server.rs`: three `kurwa-server`s over TCP on localhost.
 * `bindings/node/test/cluster.test.js` with `KURWA_SERVER=target/debug/kurwa-server`.

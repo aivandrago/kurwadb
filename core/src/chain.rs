@@ -362,6 +362,15 @@ impl Chain {
         &self.ckpts
     }
 
+    /// The chain's open files and the end of their last whole frame (what a point-in-time copy holds of them).
+    pub(crate) fn files(&self) -> Vec<(PathBuf, u64)> {
+        let mut v = vec![(self.log.path.clone(), self.log.len)];
+        if let Some(l) = &self.ckpt_log {
+            v.push((l.path.clone(), l.len));
+        }
+        v
+    }
+
     /// The first row the chain file holds (1, or the row after the last checkpoint).
     pub fn first(&self) -> u64 {
         self.base + 1

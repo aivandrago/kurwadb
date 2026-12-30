@@ -346,6 +346,7 @@ fn open_once(dir: &Path, o: &ReadOptions) -> Result<(Inner, OpenReport, bool), A
         cold_ram: 0,
         atoms: Atoms::default(),
         vopts: Default::default(),
+        auto_compact: true,
     };
     let mut rep = OpenReport::default();
     if before.is_some() {

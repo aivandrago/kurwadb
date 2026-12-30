@@ -54,6 +54,23 @@ impl Log {
         Ok((Log { path: path.to_path_buf(), file, len: pos, alloc: file_len.max(pos), dirty: false }, cut))
     }
 
+    /// Move the end of a log opened read-only on over the whole frames its writer has appended since.
+    pub(crate) fn extend(&mut self) -> Result<(), Error> {
+        let file_len = self.file.metadata().map_err(|e| Error::io(&self.path, e))?.len();
+        let mut buf = Vec::new();
+        while let Some(end) = frame_at(&self.file, self.len, file_len, &mut buf).map_err(|e| Error::io(&self.path, e))? {
+            self.len = end;
+        }
+        self.alloc = file_len.max(self.len);
+        Ok(())
+    }
+
+    /// Copy the whole frames (the first `len` bytes) to a new file, synced. Reads the file that was opened, also when
+    /// another one has its name since.
+    pub(crate) fn copy_to(&self, to: &Path) -> Result<(), Error> {
+        copy_file(&self.file, &self.path, self.len, to)
+    }
+
     /// Append one frame (not yet synced). Returns its offset.
     pub fn append(&mut self, payload: &[u8]) -> Result<u64, Error> {
         if payload.is_empty() || payload.len() > MAX_FRAME {
@@ -153,6 +170,20 @@ impl Log {
         }
         Ok(())
     }
+}
+
+/// The first `len` bytes of an open file, written to a new file and synced.
+pub(crate) fn copy_file(from: &File, name: &Path, len: u64, to: &Path) -> Result<(), Error> {
+    let out = OpenOptions::new().write(true).create_new(true).open(to).map_err(|e| Error::io(to, e))?;
+    let mut buf = vec![0u8; (1u64 << 20).min(len) as usize];
+    let mut pos = 0u64;
+    while pos < len {
+        let n = ((len - pos) as usize).min(buf.len());
+        from.read_exact_at(&mut buf[..n], pos).map_err(|e| Error::io(name, e))?;
+        out.write_all_at(&buf[..n], pos).map_err(|e| Error::io(to, e))?;
+        pos += n as u64;
+    }
+    out.sync_all().map_err(|e| Error::io(to, e))
 }
 
 /// Read the frames of a log file from the start. Returns the end of the last whole frame, the size of the file and the

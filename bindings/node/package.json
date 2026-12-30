@@ -1,6 +1,6 @@
 {
   "name": "@kurwa/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Embedded agent memory for Node: records with indexes, BM25 and vector search, TTL cache, fail-closed counters, hash-chained logs.",
   "license": "Apache-2.0",

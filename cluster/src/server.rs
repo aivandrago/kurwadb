@@ -777,6 +777,16 @@ impl Srv {
             o.push_str(&format!("kurwa_raft_replication_lag{{peer=\"{id}\"}} {}\n", st.last_log_index.saturating_sub(*m)));
         }
         g(&mut o, "snapshots_built_total", self.node.sm.sh.built.load(Ordering::Relaxed) as f64);
+        // what snapshot builds cost: the lock part stops reads and applies, the rest (packing, syncing) does not
+        let sn = &self.node.sm.sh.snap;
+        let sec = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
+        g(&mut o, "snapshot_build_last_seconds", sec(&sn.last_us));
+        g(&mut o, "snapshot_build_seconds_total", sec(&sn.total_us));
+        g(&mut o, "snapshot_lock_hold_last_seconds", sec(&sn.lock_last_us));
+        g(&mut o, "snapshot_lock_hold_max_seconds", sec(&sn.lock_max_us));
+        g(&mut o, "snapshot_compactions_total", sn.compactions.load(Ordering::Relaxed) as f64);
+        g(&mut o, "snapshot_compaction_last_seconds", sec(&sn.compact_last_us));
+        g(&mut o, "snapshot_compaction_max_seconds", sec(&sn.compact_max_us));
         g(&mut o, "snapshots_installed_total", self.node.sm.sh.installed.load(Ordering::Relaxed) as f64);
         g(&mut o, "forwarded_total", self.m.forwarded.load(Ordering::Relaxed) as f64);
         g(&mut o, "errors_total", self.m.errors.load(Ordering::Relaxed) as f64);
@@ -791,6 +801,15 @@ impl Srv {
             }
         }
         g(&mut o, "process_peak_resident_bytes", peak_rss() as f64);
+        // resident memory by kind: heap and other anonymous memory, and mapped files (the body segment, the model),
+        // which the kernel can drop and read again
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for (key, name) in [("RssAnon:", "process_resident_anon_bytes"), ("RssFile:", "process_resident_file_bytes")] {
+                if let Some(kb) = status.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()) {
+                    g(&mut o, name, kb * 1024.0);
+                }
+            }
+        }
         if let Some(k) = &self.node.tuning.ckpt_keys {
             g(&mut o, "checkpoint_keys", k.len() as f64);
         }
@@ -822,6 +841,8 @@ impl Srv {
             g(&mut o, "store_docs", s.docs as f64);
             g(&mut o, "store_chain_rows", s.chain_rows as f64);
             g(&mut o, "store_wal_bytes", s.wal_bytes as f64);
+            g(&mut o, "store_cold_ram_bytes", s.cold_ram_bytes as f64);
+            g(&mut o, "store_generation", s.generation as f64);
             g(&mut o, "store_lsn", s.lsn as f64);
         }
         self.m.writes.render("kurwa_request_seconds", "kind=\"write\",", &mut o);
@@ -1125,37 +1146,6 @@ impl Srv {
         }
     }
 
-    /// Every replica: a snapshot once the log after the last one holds `snapshot_bytes` (openraft snapshots by
-    /// entry count only). Bounds what a restart applies again in one batch, and so the memory of a reopen.
-    async fn snapshotter(self: Arc<Self>) {
-        let limit = self.cfg.tuning.snapshot_bytes;
-        if limit == 0 {
-            return;
-        }
-        let mut asked: Option<(u64, Instant)> = None;
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if self.stopping.load(Ordering::Relaxed) {
-                return;
-            }
-            let st = self.node.status();
-            // one request at a time: wait for the snapshot asked for (or 60 s) before asking again
-            if let Some((at, when)) = asked {
-                if st.snapshot <= at && when.elapsed() < Duration::from_secs(60) {
-                    continue;
-                }
-                asked = None;
-            }
-            let base = st.snapshot.min(st.applied);
-            if st.applied > base && self.node.log.bytes_after(base) > limit {
-                asked = Some((st.snapshot, Instant::now()));
-                if let Err(e) = self.node.snapshot_now().await {
-                    eprintln!("kurwa-server {}: snapshot by size: {e}", self.cfg.id);
-                }
-            }
-        }
-    }
-
     /// Read the certificates again when their files change (a Secret volume is updated in place). New connections
     /// use the new ones; pooled peer connections are dropped so the next requests handshake with them too.
     async fn tls_watch(self: Arc<Self>) {
@@ -1244,7 +1234,6 @@ impl Srv {
         }));
         tasks.push(tokio::spawn(self.clone().form()));
         tasks.push(tokio::spawn(self.clone().controller()));
-        tasks.push(tokio::spawn(self.clone().snapshotter()));
         if self.cfg.backup.is_some() {
             tasks.push(tokio::spawn(self.clone().backup_loop()));
         }

@@ -5,6 +5,7 @@
 //!              [--bootstrap] [--init-from DIR|BUNDLE] [--client 0.0.0.0:7700] [--peer 0.0.0.0:7701]
 //!              [--http 0.0.0.0:7702] [--read linearizable|lease|stale:MS] [--model DIR] [--lease-reads]
 //!              [--heartbeat-ms 250] [--election-ms 1000-2000] [--snapshot-every 10000] [--snapshot-bytes 33554432]
+//!              [--compact-log-bytes 16777216] [--compact-cold-bytes 4194304]
 //!              [--tls-dir DIR [--tls-clients NAME,..] [--tls-peers NAME,..] [--tls-reload-s 30]]
 //!              [--client-tokens FILE] [--checkpoint-keys FILE] [--auto-enable-version] [--feed-acl FILE]
 //!              [--backup-to s3://BUCKET/PREFIX --backup-recipients FILE [--backup-every-s 3600] [--backup-keep 48]
@@ -213,6 +214,19 @@ fn certs_cmd(a: &Args) -> i32 {
     }
 }
 
+/// glibc gives a thread that allocates under contention a heap (arena) of its own, up to 8 per core, and keeps the
+/// freed memory of each: the blocking threads of snapshot builds and installs then hold memory the process no
+/// longer uses. Two arenas, unless MALLOC_ARENA_MAX says otherwise.
+fn limit_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // Safety: mallopt only sets an allocator parameter; called before the runtime's threads start.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+    }
+}
+
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().expect("a runtime")
 }
@@ -370,6 +384,8 @@ fn serve(a: &Args) {
     tuning.snapshot_every = num("snapshot-every", tuning.snapshot_every);
     tuning.snapshot_bytes = num("snapshot-bytes", tuning.snapshot_bytes);
     tuning.keep_after_snapshot = num("keep-after-snapshot", tuning.keep_after_snapshot);
+    tuning.compaction.log_bytes = num("compact-log-bytes", tuning.compaction.log_bytes);
+    tuning.compaction.cold_bytes = num("compact-cold-bytes", tuning.compaction.cold_bytes);
     tuning.write_timeout = Duration::from_millis(num("write-timeout-ms", tuning.write_timeout.as_millis() as u64));
     tuning.lease_reads = flag("lease-reads");
     if matches!(read_default, ReadMode::Lease) && !tuning.lease_reads {
@@ -406,6 +422,7 @@ fn serve(a: &Args) {
         restore_s3: s3_conf(a),
         age_identity: get("age-identity").filter(|d| !d.is_empty()).map(PathBuf::from),
     };
+    limit_arenas();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(num("threads", 2) as usize).build().expect("a runtime");
     let r = rt.block_on(async move {
         eprintln!("kurwa-server {}: {} (peers {:?}), clients on {}", cfg.id, cfg.dir.display(), cfg.peers, cfg.listen_client);

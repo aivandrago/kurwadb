@@ -14,6 +14,8 @@ class Store {
   }
   /** A picture of the directory for reading, beside its writer (no lock, no file changed); every write fails. */
   static openReadOnly(dir) { return new Store(native.Store.openReadOnly(dir)); }
+  static backup(dir, into) { return native.Store.backup(dir, into); }
+  static isLocked(dir) { return native.Store.isLocked(dir); }
   constructor(n, chainCache = 1024) { this.n = n; this.chainCacheRows = chainCache; this.chainWin = new Map(); }
   put(coll, records) { this.n.put(coll, (Array.isArray(records) ? records : [records]).map(record)); }
   get(coll, id) { return recordOut(this.n.get(coll, id)); }

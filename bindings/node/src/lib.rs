@@ -47,6 +47,18 @@ fn out_val(v: &k::Val) -> Either<String, i64> {
     }
 }
 
+/// What `Store.backup` copied and checked.
+#[napi(object)]
+pub struct BackupOut {
+    pub generation: f64,
+    pub bytes: f64,
+    pub files: Vec<String>,
+    pub collections: f64,
+    pub records: f64,
+    pub chains: f64,
+    pub chain_rows: f64,
+}
+
 #[napi(object)]
 pub struct OpenOptions {
     /// "group" (default), "always" or "never"
@@ -926,6 +938,28 @@ impl Store {
     pub fn open_read_only(dir: String) -> Result<Store> {
         let (s, _) = k::Store::open_read_only(dir, k::readonly::ReadOptions::default()).map_err(err)?;
         Ok(Store { s })
+    }
+
+    /// A verified copy of the store in `dir` in the new or empty directory `into`, also while another process writes
+    /// it (core `Store::backup`). Blocks until the copy is checked.
+    #[napi]
+    pub fn backup(dir: String, into: String) -> Result<BackupOut> {
+        let r = k::Store::backup(dir, into).map_err(err)?;
+        Ok(BackupOut {
+            generation: r.generation as f64,
+            bytes: r.files.iter().map(|f| f.1).sum::<u64>() as f64,
+            files: r.files.into_iter().map(|f| f.0).collect(),
+            collections: r.collections as f64,
+            records: r.records as f64,
+            chains: r.chains as f64,
+            chain_rows: r.chain_rows as f64,
+        })
+    }
+
+    /// Whether a process has the store in `dir` open for writing now.
+    #[napi]
+    pub fn is_locked(dir: String) -> Result<bool> {
+        k::Store::is_locked(dir).map_err(err)
     }
 
     #[napi(factory)]

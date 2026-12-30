@@ -109,6 +109,14 @@ export declare class Store {
   static open(dir: string, options?: OpenOptions): Store;
   /** A picture of the directory for reading, beside the process that writes it (no lock, no file changed): what the writer had at the open; every write throws. */
   static openReadOnly(dir: string): Store;
+  /**
+   * A copy of the store in `dir` in `into` (a new or empty directory), also while another process writes it: one moment
+   * of the store, opened and with every chain verified before this returns. Throws (and leaves `into` empty) when the
+   * store is damaged. `files`: the names in `into`.
+   */
+  static backup(dir: string, into: string): { generation: number; bytes: number; files: string[]; collections: number; records: number; chains: number; chainRows: number };
+  /** Whether a process has the store in `dir` open for writing now (nothing is changed). */
+  static isLocked(dir: string): boolean;
   /** Throws KURWA_CONFLICT when a record would take a unique key another live record holds (nothing is written). */
   put(coll: string, records: RecordIn | RecordIn[]): void;
   get(coll: string, id: number): RecordOut | undefined;

@@ -111,6 +111,16 @@ To look into a store, also while the agent has it open, use the read-only `kurwa
 ([`cli/`](cli/README.md), [ADR 0005](docs/adr/0005-read-only-inspection.md)): stats, keys, values, search hits with
 their scores, and checksum and hash-chain verification.
 
+## Back up a store that is in use
+
+`Store.backup(dir, into)` (Rust: `Store::backup`) copies the store in `dir` into a new or empty directory while its
+writer, this process or another one, goes on. The copy is one moment of the store: records and hash chains agree. It is
+opened and every chain verified before the call returns, so a damaged store gives an error instead of a backup.
+`Store.isLocked(dir)` says whether a process has a store open for writing.
+
+The Node package with its native addon is built for Linux and macOS (x64, arm64) on one Linux machine:
+`bindings/node/scripts/package.sh <out dir>` (cargo-zigbuild), with `SHA256SUMS`.
+
 ## Measured
 
 Speed is part of the contract: **a release that is slower than the one before it is a broken release.** At dop's size
