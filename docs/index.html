@@ -14,7 +14,7 @@
 <meta property="og:image" content="https://kurwadb.dev/img/cover.png">
 <link rel="canonical" href="https://kurwadb.dev/">
 <meta name="google-site-verification" content="0ua9guO6z_gygyVQBFMmRd4_kTe2_kyh-3cNCYTPu3E">
-<link rel="stylesheet" href="assets/pages.css"><link rel="stylesheet" href="assets/demo.css">
+<link rel="stylesheet" href="assets/pages.css?v=681465cb"><link rel="stylesheet" href="assets/demo.css?v=2fc22ed8">
 </head>
 <body class="demo">
 <a class="skip" href="#main">Skip to content</a>
@@ -57,7 +57,7 @@ claude mcp add --transport http --scope user \
 <section class="panel s" id="behind"><h2>Where it is behind today</h2><dl class="behindl"><dt>Large collections live in memory</dt><dd>372 MB at 106,000 records; SQLite needs 12.</dd><dt>One process writes to a folder</dt><dd>Others read a picture of it, or you run the server.</dd><dt>No timers and no retries</dt><dd>Your code does that, or <a href="article.html#temporal">Temporal</a>.</dd><dt>Rewordings slip through</dt><dd>About a third of the repeats people had found were missed.</dd><dt>Millions of documents</dt><dd>Pick a vector database.</dd></dl></section>
 <section class="panel f" id="cluster"><h2>It also runs as a cluster</h2><p>We killed the leading server while programs were writing, again and again. 26 December 2026, three servers on one machine.</p><div class="kpi" style="margin-bottom:0;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))"><div><b>80</b><span>leading servers killed</span></div><div><b>0</b><span>confirmed writes lost, out of 5.6 million</span></div><div><b>0.3–0.4 s</b><span>typical pause; the longest was 4.8 s</span></div></div><p style="margin-top:20px"><a href="https://github.com/aivandrago/kurwadb/blob/main/docs/BENCHMARKS-cluster.md">Every run</a>. The server image <code>registry.hypersurgery.dev/public/kurwa-server:0.1.0</code> is from that day and does not have the known-already lookup yet; the source does.</p></section>
 </div></div>
-<script src="assets/demo-data.js"></script><script src="assets/demo.js"></script>
+<script src="assets/demo-data.js?v=4abcbfbd"></script><script src="assets/demo.js?v=f477c25d"></script>
 
 </main>
 <footer><div class="w"><p><a href="https://github.com/aivandrago/kurwadb">Source on GitHub</a></p><p><a href="https://github.com/aivandrago/kurwadb/blob/main/docs/BENCHMARKS-compare.md">Benchmark report</a></p><p><a href="https://github.com/aivandrago/kurwadb/tree/main/docs/adr">Design records</a></p><p>Apache 2.0. Bóbr, kurwa.</p></div></footer>
