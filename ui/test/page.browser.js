@@ -225,8 +225,21 @@ async function start(dir) {
     await p.click('[data-tree-as=map]');
     await p.waitForSelector('[data-map-node="topic:рецепты"]');
     await shot('map');
+    // closing the drawer gives the map its width back: the tree is fitted to it, unless it was moved by hand
+    const at = () => p.locator('[data-ktree-map] svg > g').getAttribute('transform');
+    const closed = async () => { await p.click('[data-tree-drawer-close]'); await p.waitForSelector('.kt-pane.open', { state: 'hidden' }); await p.waitForTimeout(400); };
+    await closed();
+    const after = await at();
+    await p.click('[data-map-fit]');
+    assert.equal(after, await at(), 'the map is fitted again when the drawer closes');
+    await p.click('[data-map-node="topic:работа"]');
+    await p.waitForSelector('.kt-pane.open .fact');
+    await p.waitForTimeout(400);
+    await p.click('[data-map-zoom=in]');
+    const mine = await at();
+    await closed();
+    assert.equal(await at(), mine, 'a map zoomed by hand stays as it is');
     await p.click('[data-tree-as=tree]');
-    await p.click('[data-tree-drawer-close]');
     // a view that is slow to come does not land on top of the one opened after it
     await p.click('[data-knowledge-tab=review]');
     await p.waitForSelector('.zero');

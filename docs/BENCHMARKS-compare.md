@@ -25,6 +25,9 @@ Step 3, the vector index (ADR 0020): ×100 vector top-10 4.09 ms → 788 µs at 
 results are scored again with 8 more bits a number: recall@10 1.000 at ×1 and ×10, 0.985 at ×100. A large hybrid search runs
 its halves at the same time: ×100 1.27 → 0.80 ms (Qdrant 588 µs). The tables below are from before.
 
+**Again (2026-12-31):** all five engines measured on one machine on one day with module 0.3.0:
+[All five again](#all-five-again-module-030-2026-12-31).
+
 ## Fairness rules
 
 1. **Same data**: one dataset file set per run (`bench/compare/data.js`), read by every engine: items (id, kind, node,
@@ -400,6 +403,59 @@ fusion for hybrid search.
 | built-in embedding | static model (potion-base-8M) in-process | no (separate extensions) | registry: a provider must be chosen | default ONNX model | FastEmbed in the client; inference in the managed cloud |
 | replicas / cluster | designed (ADR 0016), not built | no | enterprise product | distributed deployment | yes (Raft, shards) |
 | durable write before the answer (observed) | yes: 1 fdatasync | yes: 4 fsyncs (rollback journal) or 1 (WAL) | **no fsync-family call seen** | yes: 8 fsyncs | 1 msync of the WAL (+ 0.03 fsync) |
+
+## All five again, module 0.3.0 (2026-12-31)
+
+After the exact vectors every engine was measured again on one machine on one day: the MacBook Air M4 above, a new
+synthetic set of each size (same generator and seed, texts from the design documents as they are now), 5 runs a config at
+×1 and 3 at ×100, medians. The configs are the ones that did best above, not all of them. Versions: kurwa-core 0.3.0,
+Qdrant 1.21.0, Chroma 1.5.9, LanceDB 0.42.1, sqlite-vec 0.1.9. JSON: `bench/compare/results/0.3.0-mac-x1` and `-x100`.
+
+* **×1 (1 060 records):** KurwaDB is first in every search: by meaning 31.7 µs against 288 µs (Qdrant), by words 10.7 µs
+  against 267 µs, both 127 µs against 395 µs, filtered 14.8 µs against 143 µs. Recall@10 is 1.000.
+* **×100 (106 000 records):** Qdrant answers sooner by meaning (393 µs against 683 µs), by words (384 against 425 µs) and
+  both (590 against 891 µs), at recall@10 0.718 against 0.996. Settings that make Qdrant search harder were not measured in this run. Filtered
+  searches are fastest in KurwaDB, 35 µs against 306 µs.
+* **Cost at ×100:** 372 MB and 356 ms to open, where sqlite-vec takes 12 MB and 29 ms.
+* Durable writes are in the table for completeness: fsync in the Mac's VM is not a device flush.
+
+×1:
+
+| engine | vector p50 | vector p99 | recall@10 | filtered p50 | filtered p99 | filtered recall@10 | full text p50 | full text p99 | same top-10 as FTS5 | hybrid p50 | hybrid p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| KurwaDB (Node, embedded) | 31.7 µs | 43.5 µs (40.8–50.1) | 1.000 | 14.8 µs | 33.8 µs (33.2–35.9) | 1.000 | 10.7 µs | 18.0 µs (17.5–18.7) | 0.80 | 127 µs | 150 µs (147–168) |
+| LanceDB (Node, embedded) | 755 µs | 1.20 ms (1.14–1.25) | 1.000 | 969 µs (952–1007) | 1.15 ms (1.12–2.30) | 1.000 | 488 µs | 596 µs | 0.75 | 1.25 ms | 2.16 ms (2.06–2.71) |
+| sqlite-vec + FTS5 (Node) | 295 µs (278–305) | 342 µs (311–1156) | 1.000 | 200 µs (193–221) | 306 µs (295–1189) | 1.000 | 273 µs (268–284) | 663 µs (651–829) | 1.00 | 706 µs (691–729) | 1.13 ms (1.11–1.76) |
+| sqlite-vec tuned | 3.77 ms | 4.61 ms (4.47–5.88) | 1.000 | 143 µs (138–155) | 226 µs (220–257) | 1.000 | 267 µs | 654 µs | 1.00 | 4.43 ms | 5.18 ms (5.05–6.66) |
+| Chroma persistent tuned | 583 µs (558–596) | 628 µs (598–796) | 0.993 | 697 µs | 1.29 ms | 1.000 | — | — | — | — | — |
+| Qdrant server tuned (gRPC) | 288 µs (276–295) | 333 µs | 1.000 | 261 µs (256–270) | 330 µs (311–354) | 1.000 | 282 µs (275–292) | 337 µs (324–433) | 0.65 | 395 µs (372–400) | 455 µs (425–501) |
+
+| engine | ingest | index build after | import | open + first query | RSS: import | RSS: open + queries | disk | durable write p50 | durable write p99 | fsync-family calls a write | idle CPU, 60 s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| KurwaDB (Node, embedded) | 68.2 ms (66.3–74.0) | — | 8.51 ms (8.24–9.30) | 3.57 ms (3.29–4.21) | 4.84 MB | 6.35 MB | 2.48 MB | 52.5 µs (51.2–60.8) | 70.3 µs (67.8–73.0) | 1 fdatasync | 0.00 ms |
+| LanceDB (Node, embedded) | 19.4 ms (18.0–25.1) | 41.0 ms (38.8–52.8) | 38.2 ms (37.1–47.8) | 7.89 ms (7.34–9.53) | 39.2 MB | 141 MB | 9.35 MB | 712 µs (689–727) | 808 µs (767–1072) | 0 | 80.0 ms |
+| sqlite-vec + FTS5 (Node) | 40.5 ms | — | 4.88 ms | 3.37 ms (3.02–3.96) | 1.63 MB | 10.5 MB | 4.37 MB | 885 µs (829–934) | 3.31 ms (3.13–3.39) | 4 fsync | 0.00 ms |
+| sqlite-vec tuned | 91.4 ms (84.4–108) | — | 4.98 ms (4.33–5.26) | 9.01 ms (7.47–11.1) | 1.62 MB | 10.4 MB | 29.6 MB | 58.0 µs (50.7–58.5) | 1.48 ms (1.35–1.51) | 1 fsync | — |
+| Chroma persistent tuned | 440 ms (436–464) | — | 293 ms (271–305) | 26.9 ms (26.0–27.8) | 49.2 MB | 26.2 MB | 14.1 MB | 2.78 ms (2.62–2.91) | 4.54 ms (3.47–4.73) | 8 fsync | — |
+| Qdrant server tuned (gRPC) | 250 ms (244–266) | 0.72 ms (0.62–0.92) | 511 ms (478–516) | 93.9 ms (86.0–112) | 104 MB | 10.2 MB + server 192 MB | 7.12 MB | 267 µs (264–284) | 699 µs (676–2446) | 0.03 fsync, 1 msync | — |
+
+×100:
+
+| engine | vector p50 | vector p99 | recall@10 | filtered p50 | filtered p99 | filtered recall@10 | full text p50 | full text p99 | same top-10 as FTS5 | hybrid p50 | hybrid p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| KurwaDB (Node, embedded) | 683 µs | 925 µs (825–954) | 0.996 | 35.0 µs (34.5–36.8) | 1.78 ms (1.69–2.10) | 1.000 | 425 µs | 841 µs | 0.70 | 891 µs (847–905) | 1.19 ms (0.99–1.27) |
+| LanceDB tuned | 1.86 ms | 2.96 ms (2.36–3.26) | 0.629 | 1.40 ms | 2.21 ms | 0.836 | 1.01 ms | 2.64 ms | 0.64 | 1.55 ms | 3.26 ms |
+| sqlite-vec + FTS5 (Node) | 22.1 ms | 25.3 ms (23.7–25.5) | 1.000 | 13.8 ms (13.3–14.4) | 25.9 ms (25.1–26.7) | 1.000 | 19.4 ms | 43.5 ms | 1.00 | 43.8 ms | 77.2 ms (69.6–77.3) |
+| Chroma persistent tuned | 3.00 ms (2.85–3.07) | 4.32 ms (4.18–4.83) | 0.820 | 50.0 ms | 113 ms | 0.964 | — | — | — | — | — |
+| Qdrant server tuned (gRPC) | 393 µs (384–421) | 478 µs (444–1908) | 0.718 | 306 µs | 490 µs (456–508) | 0.907 | 384 µs | 521 µs | 0.41 | 590 µs | 752 µs |
+
+| engine | ingest | index build after | import | open + first query | RSS: import | RSS: open + queries | disk | durable write p50 | durable write p99 | fsync-family calls a write | idle CPU, 60 s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| KurwaDB (Node, embedded) | 8111 ms (7753–8230) | — | 7.57 ms (7.01–7.82) | 356 ms | 4.84 MB | 372 MB | 259 MB | 52.5 µs (51.2–55.4) | 73.0 µs (68.2–89.8) | 1 fdatasync | 0.00 ms |
+| LanceDB tuned | 821 ms (751–895) | 7490 ms | 40.6 ms (39.1–44.3) | 12.3 ms (11.3–12.6) | 39.8 MB | 139 MB | 195 MB | 764 µs (727–789) | 1.06 ms (1.02–1.26) | 0 | — |
+| sqlite-vec + FTS5 (Node) | 4150 ms | — | 4.33 ms (4.27–4.80) | 29.4 ms (27.6–31.0) | 1.63 MB | 12.2 MB | 336 MB | 923 µs (877–998) | 3.35 ms (3.19–3.86) | 4 fsync | 0.00 ms |
+| Chroma persistent tuned | 92628 ms | — | 304 ms (293–310) | 158 ms (151–163) | 49.2 MB | 208 MB | 1087 MB | 4.00 ms (3.77–4.01) | 6.30 ms (6.19–6.54) | 8 fsync | — |
+| Qdrant server tuned (gRPC) | 16995 ms (16951–17844) | 2355 ms (2309–6418) | 539 ms | 193 ms (132–246) | 104 MB | 10.2 MB + server 390 MB (347–391) | 440 MB | 266 µs | 910 µs (879–1005) | 0.04 fsync, 1 msync | — |
 
 ## Side note: each engine with its own default embedding
 

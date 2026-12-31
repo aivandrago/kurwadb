@@ -429,6 +429,7 @@ main:has(.kt-split[data-push]){padding-right:var(--ktpush,28px)}
   }
   function fitMap() {
     const box = S.map.box;
+    S.map.byHand = false;
     const W = mapW(), H = box.clientHeight || 600;
     let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
     for (const p of S.map.pos.values()) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x + 200); y0 = Math.min(y0, p.y - 14); y1 = Math.max(y1, p.y); }
@@ -453,6 +454,7 @@ main:has(.kt-split[data-push]){padding-right:var(--ktpush,28px)}
     S.map.box.classList.toggle('tight', ROWH * S.mz.k < 14);
   };
   function zoomAt(f, cx, cy) {
+    S.map.byHand = true;
     const k = Math.max(0.15, Math.min(3, S.mz.k * f));
     S.mz.x = cx - ((cx - S.mz.x) * k) / S.mz.k; S.mz.y = cy - ((cy - S.mz.y) * k) / S.mz.k; S.mz.k = k;
     applyZoom();
@@ -471,7 +473,7 @@ main:has(.kt-split[data-push]){padding-right:var(--ktpush,28px)}
       if (!drag) return;
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (!drag.moved && Math.hypot(dx, dy) < 4) return;
-      if (!drag.moved) { drag.moved = true; box.setPointerCapture(e.pointerId); box.classList.add('drag'); }
+      if (!drag.moved) { drag.moved = true; S.map.byHand = true; box.setPointerCapture(e.pointerId); box.classList.add('drag'); }
       S.mz.x = drag.mx + dx; S.mz.y = drag.my + dy; applyZoom();
     });
     const end = (e) => { if (drag && drag.moved) { box.classList.remove('drag'); try { box.releasePointerCapture(e.pointerId); } catch { /* not captured */ } } setTimeout(() => { drag = null; }, 0); };
@@ -484,11 +486,12 @@ main:has(.kt-split[data-push]){padding-right:var(--ktpush,28px)}
     box.addEventListener('dblclick', (e) => { const g = e.target.closest('[data-map-node]'); const n = g && S.byId.get(g.dataset.mapNode); if (n && kidsOf(n.id).length) toggle(n); });
     box.addEventListener('keydown', keys);
     // the drawer opening or closing changes the Map's width: the drawing stays where it is (it hangs from the left),
-    // and only a selected node that would end up out of sight is brought back into view
+    // and only a selected node that would end up out of sight is brought back into view. Closed: that shift has no
+    // reason any more, so the tree is fitted again, unless the person moved or zoomed it by hand
     let rzT = 0;
     new ResizeObserver(() => {
       cancelAnimationFrame(rzT);
-      rzT = requestAnimationFrame(() => { if (!S.map.g || S.st.show !== 'map' || !box.isConnected) return; const p = S.map.pos.get(selId()); if (p) centreOn(p); });
+      rzT = requestAnimationFrame(() => { if (!S.map.g || S.st.show !== 'map' || !box.isConnected) return; if (!selId() && !S.map.byHand) { fitMap(); return; } const p = S.map.pos.get(selId()); if (p) centreOn(p); });
     }).observe(box);
     return box;
   }
