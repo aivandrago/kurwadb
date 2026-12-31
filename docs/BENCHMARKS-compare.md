@@ -21,6 +21,10 @@ Step 2, hybrid fusion of each side's top N from 5 000 records: ×10 hybrid 1.42 
 Step 3, the vector index (ADR 0020): ×100 vector top-10 4.09 ms → 788 µs at recall@10 0.985 (Qdrant 392 µs at
 0.70; at recall ≥ 0.95 nothing else in the table is faster), ×10 394 → 102 µs (Qdrant 400 µs), ×100 hybrid 1.42 ms.
 
+**After (2026-12-30, [ADR 0023](adr/0023-exact-vectors.md), section [Exact vectors](#exact-vectors-2026-12-30)).** The best
+results are scored again with 8 more bits a number: recall@10 1.000 at ×1 and ×10, 0.985 at ×100. A large hybrid search runs
+its halves at the same time: ×100 1.27 → 0.80 ms (Qdrant 588 µs). The tables below are from before.
+
 ## Fairness rules
 
 1. **Same data**: one dataset file set per run (`bench/compare/data.js`), read by every engine: items (id, kind, node,
@@ -333,6 +337,24 @@ LanceDB 1.83 ms at 0.611, tuned Chroma 2.75 ms at 0.836, sqlite-vec 24 ms at 1.0
 ≥ 0.95, 2× slower than Qdrant at a recall Qdrant does not reach; ×10: 102 µs vs Qdrant 400 µs (recall 0.964 vs
 1.000). **Hybrid** ×100 1.42 ms vs Qdrant 588 µs (2.4× slower; was 29×), ×10 184 µs vs 525 µs. **Filtered** and
 **full text** as after step 1.
+
+## Exact vectors (2026-12-30)
+
+[ADR 0023](adr/0023-exact-vectors.md): what the 8 bits lost is kept on disk and scores the best results again; from 20 000
+vectors a hybrid search runs its halves at the same time. The other engines were not run again.
+
+| | recall@10 | vector p50 | hybrid p50 | open | memory of its own |
+|---|---:|---:|---:|---:|---:|
+| ×1 (1 060), before | 0.980 | 28 µs | 128 µs | 2.1 ms | 8 MB |
+| ×1, after | **1.000** | 33 µs | 134 µs | 2.4 ms | 8 MB |
+| ×10 (10 600), before | 0.984 | 124 µs | 192 µs | 34 ms | 29 MB |
+| ×10, after | **1.000** | 128 µs | 195 µs | 29 ms | 29 MB |
+| ×100 (106 000), before | 0.969 | 668 µs | 1.27 ms | 350 ms | 337 MB |
+| ×100, after | **0.985** | 676 µs | **0.80 ms** | 338 ms | 340 MB |
+
+2026-12-30, the release build of the commit before against this one, taking turns in one container on the machine of the
+synthetic runs; the median of three runs, each three times over the set's queries. "Memory of its own" is anonymous
+memory; at ×100 the mapped file adds up to 30 MB of pages the system can take back. p99 at ×100 was too noisy to compare.
 
 ## Verdict per workload
 

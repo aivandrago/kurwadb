@@ -9,6 +9,8 @@
 //! recall holds. A filtered search with few candidates always scans them. PERFORMANCE.md and
 //! docs/BENCHMARKS-compare.md have the measured times.
 //!
+//! The best few results are scored again with 8 more bits a number, kept in a mapped file (`exact.rs`, ADR 0023).
+//!
 //! A stored vector is quantized to 8 bits with its own scale (a quarter of the memory of f32; the cosine moves by less
 //! than 0.01, measured in the tests). The query stays f32. Rows are stable: a deleted record frees its row for the
 //! next one (never a row the graph still holds), so the graph can name rows.
@@ -116,7 +118,22 @@ pub struct Flat {
     /// built again when the collection has twice as many. Saved in the snapshot.
     parked: usize,
     park: std::sync::atomic::AtomicBool,
+    fine: Fine,
 }
+
+/// What the 8-bit rows lost, 8 more bits a number (`exact`): on disk for the rows of the last compaction, in memory
+/// for those written since. A row has the ones in memory, if any, else the ones on disk.
+#[derive(Default)]
+struct Fine {
+    base: Option<crate::exact::Base>,
+    /// By row of memory, the row of the file (None: the same).
+    at: Option<Vec<u32>>,
+    new: HashMap<usize, Box<[i8]>>,
+}
+
+/// How far a cosine of an 8-bit row can be from the exact one, with room to spare: a caller's `min` is applied after
+/// the exact score, so the first pass must not drop a row this close to it.
+pub const ROUGH: f32 = 0.01;
 
 /// A query ready for scoring: normalized, and as 16-bit integers with one scale, so that a row's cosine is an integer
 /// dot product (`dot16`; a cosine moves by less than 1e-4 against the f32 query, measured in the tests).
@@ -239,6 +256,13 @@ fn quantize(u: &[f32]) -> (Vec<i8>, f32) {
     (u.iter().map(|x| (x / s).round().clamp(-127.0, 127.0) as i8).collect(), s)
 }
 
+/// What `quantize` lost of `u`, in steps of `sc / 254`.
+fn rest(u: &[f32], q: &[i8], sc: f32) -> Box<[i8]> {
+    if sc == 0.0 {
+        return vec![0; u.len()].into();
+    }
+    u.iter().zip(q).map(|(x, q)| ((x - *q as f32 * sc) / sc * 254.0).round().clamp(-127.0, 127.0) as i8).collect()
+}
 
 impl Flat {
     /// Vectors held.
@@ -286,11 +310,76 @@ impl Flat {
             + self.slot.len() * 24
             + self.graph.as_ref().map_or(0, |g| g.bytes())
             + self.prefilter.as_ref().map_or(0, |p| p.codes.bytes())
+            + self.fine.new.len() * (self.dim + 32)
+            + self.fine.at.as_ref().map_or(0, |a| a.len() * 4)
     }
 
-    /// The stored vector (de-quantized).
+    /// Bytes of the finer half of the vectors on disk (mapped, read a row at a time).
+    pub fn exact_bytes(&self) -> u64 {
+        self.fine.base.as_ref().map_or(0, crate::exact::mapped)
+    }
+
+    /// The stored vector (de-quantized, with its finer half when there is one).
     pub fn get(&self, id: u64) -> Option<Vec<f32>> {
-        self.slot.get(&id).map(|&s| self.row_f32(s))
+        let s = *self.slot.get(&id)?;
+        let mut v = self.row_f32(s);
+        if let Some(f) = self.fine_row(s) {
+            v.iter_mut().zip(f).for_each(|(x, r)| *x += *r as f32 * self.scale[s] / 254.0);
+        }
+        Some(v)
+    }
+
+    fn fine_row(&self, s: usize) -> Option<&[i8]> {
+        if let Some(q) = self.fine.new.get(&s) {
+            return Some(q);
+        }
+        let i = match &self.fine.at {
+            None => s,
+            Some(a) => *a.get(s)? as usize,
+        };
+        self.fine.base.as_ref()?.row(i, self.ids[s])
+    }
+
+    /// Score the first `n` of a search's results (record id, cosine of the 8-bit row; best first) again with the finer
+    /// half of their vectors, and put those in order.
+    pub fn refine(&self, u: &Prepared, v: &mut [(u64, f32)], n: usize) {
+        if self.fine.base.is_none() && self.fine.new.is_empty() {
+            return;
+        }
+        let n = n.min(v.len());
+        for x in &mut v[..n] {
+            let Some(&s) = self.slot.get(&x.0) else { continue };
+            if let Some(f) = self.fine_row(s) {
+                x.1 += dot16(f, &u.q) as f32 * (u.s * self.scale[s] / 254.0);
+            }
+        }
+        v[..n].sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    }
+
+    /// The finer half for `exact::write`, the live rows in order; None when this index has none.
+    pub(crate) fn exact_part<'a>(&'a self, name: &'a str) -> Option<crate::exact::Part<'a>> {
+        if self.live == 0 || (self.fine.base.is_none() && self.fine.new.is_empty()) {
+            return None;
+        }
+        let each = move |f: &mut dyn FnMut(u64, Option<&[i8]>) -> Result<(), Error>| {
+            for (s, id) in self.ids.iter().enumerate().filter(|x| *x.1 != FREE) {
+                f(*id, self.fine_row(s))?;
+            }
+            Ok(())
+        };
+        Some(crate::exact::Part { name, dim: self.dim, rows: self.live, each: Box::new(each) })
+    }
+
+    /// Take the finer half from a file that holds the live rows in order, and drop the ones in memory.
+    pub(crate) fn set_exact(&mut self, base: Option<crate::exact::Base>) {
+        self.fine = Fine::default();
+        let Some(b) = base.filter(|b| b.rows == self.live && b.dim == self.dim) else { return };
+        if self.live != self.ids.len() {
+            let mut n = 0;
+            let at = self.ids.iter().map(|id| if *id == FREE { u32::MAX } else { n += 1; n - 1 }).collect();
+            self.fine.at = Some(at);
+        }
+        self.fine.base = Some(b);
     }
 
     fn row_f32(&self, s: usize) -> Vec<f32> {
@@ -313,6 +402,7 @@ impl Flat {
         normalize(&mut u);
         let (q, sc) = quantize(&u);
         let row = self.put_raw(id, &q, sc);
+        self.fine.new.insert(row, rest(&u, &q, sc));
         if self.prefilter.is_some() {
             let v = self.row_f32(row);
             self.prefilter.as_mut().unwrap().codes.set(row, &v);
@@ -334,6 +424,7 @@ impl Flat {
         self.live = 0;
         self.graph = None;
         self.prefilter = None;
+        self.fine = Fine::default();
     }
 
     /// The row of `id` after the write. A row the graph holds is never written again: an overwrite moves the record
@@ -348,6 +439,7 @@ impl Flat {
             }
             self.graph.as_mut().unwrap().remove(s as u32);
             self.ids[s] = FREE;
+            self.fine.new.remove(&s);
             self.slot.remove(&id);
             self.live -= 1;
         }
@@ -373,6 +465,7 @@ impl Flat {
     pub fn remove(&mut self, id: u64) {
         let Some(s) = self.slot.remove(&id) else { return };
         self.ids[s] = FREE;
+        self.fine.new.remove(&s);
         self.live -= 1;
         match self.graph.as_mut() {
             Some(g) if g.holds(s as u32) => g.remove(s as u32),

@@ -1,0 +1,57 @@
+/* The colours and type of dop's dashboard (packages/cli/ui/index.html), without its web font (it has no Cyrillic). */
+:root{
+  /* Calm control panel (2026-12-20): a cool soft grey day theme with one slate-blue accent, and a
+     mid-grey "dusk" night theme with warm off-white ink. Low glare, no patterns; body text 7:1 or more on every surface,
+     colour only for meaning and always next to words. */
+  --bg:#E4E7EA; --panel:#EDEFF1; --sunk:#DCE0E4; --hov:#E7EAED; --ink:#252B33; --ink2:#3E4653; --mute:#4F5866; --faint:#5A6371; --line:#C9CED5; --line2:#D5D9DE;
+  --pri:#3D5A80; --prit:#fff; --prih:#334D6E; --focus:#3D5A80; --sel:#D6DEE9; --pri-tint:#DBE0E6; --pri-tint2:#C6CED8;
+  --run:#4A6A93; --runt:#2F4A6C; --runbg:#D6DEE9; --you:#94670C; --yout:#7E5300; --youbg:#EDE3CF; --ok:#4E8266; --okt:#3C6650; --okbg:#D8E4DB;
+  --bad:#B5503F; --badt:#953A2D; --badbg:#EBDAD6; --wt:#8C939C; --wtbg:#DCE0E4;
+  --histbg:#DFE7F1; --histline:#C3D0E0;
+  --track:#D3D8DE; --tipbg:#252B33; --tipt:#F3F4F6;
+  --cardline:var(--line2);
+  --sh:0 1px 2px rgba(37,43,51,.05);
+  --o-do:#565C9A; --o-sk:#94485A; --o-sn:#356C80; --o-al:#80621A; --o-am:#8E5233; --o-ot:#56687A; --o-fo:#4A7A5C; --o-wd:#74518F; --o-kw:#56701F;
+  --glow:transparent;
+  /* page blocks (.blk): one meaning per tone on every page; the header always names the block, colour only adds to it
+     (a small dot). amber = needs a person · rose = findings, errors · slate = config, reference · teal = history, activity
+     · indigo = proposals · green = healthy. accent (dot) and -t (title text where a tone is shown, AA on the panel) */
+  --blk-amber:#A0700F; --blk-amber-t:#7E5300; --blk-rose:#B5503F; --blk-rose-t:#953A2D; --blk-slate:#7A8594; --blk-slate-t:#3E4653;
+  --blk-teal:#3F7A78; --blk-teal-t:#2F5E5C; --blk-indigo:#5F69A8; --blk-indigo-t:#424B86; --blk-green:#4E8266; --blk-green-t:#3C6650;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace; color-scheme:light;
+}
+:root[data-theme=dark]{
+  /* dusk (the default since 2026-12-20, "Dusk Overview"): a mid grey, never black; the tiles one surface step lighter than
+     the page and borderless; warm off-white ink; dusty accents (body ink 8.2:1 on the page, 7.1:1 on the tiles) */
+  --bg:#474C52; --panel:#50555B; --sunk:#40454B; --hov:#4B5056; --ink:#FBF9F5; --ink2:#E9E5DD; --mute:#E2DED6; --faint:#DCD8D0; --line:#5C6268; --line2:#555A60;
+  --cardline:transparent;
+  --pri:#BCCDE1; --prit:#23272C; --prih:#CBD8E8; --focus:#BCCDE1; --sel:#454B52; --pri-tint:#4A5057; --pri-tint2:#545B63;
+  --run:#A9BED6; --runt:#C9D7E7; --runbg:#4E5866; --you:#E0C083; --yout:#EED6A6; --youbg:#5A5446; --ok:#B3CBA9; --okt:#CADDC1; --okbg:#4E5A51;
+  --bad:#EAAB96; --badt:#F5C6B7; --badbg:#5E4D49; --wt:#A6AAAF; --wtbg:#585D63;
+  --histbg:#3F4A59; --histline:#56647A;
+  --track:#3F444A; --tipbg:#F3F0E9; --tipt:#23272C;
+  --o-do:#C3C6F0; --o-sk:#F0BCC6; --o-sn:#A9D4E2; --o-al:#E6CC92; --o-am:#F0C1A4; --o-ot:#CBD5DF; --o-fo:#B5D6BF; --o-wd:#DCC1EE; --o-kw:#D2E6A6;
+  --glow:transparent;
+  --blk-amber:#E0C083; --blk-amber-t:#EED6A6; --blk-rose:#EAAB96; --blk-rose-t:#F5C6B7; --blk-slate:#B9C0C8; --blk-slate-t:#EAE6DE;
+  --blk-teal:#A3CFCB; --blk-teal-t:#C8E3E0; --blk-indigo:#BFC3EC; --blk-indigo-t:#D6D9F5; --blk-green:#B3CBA9; --blk-green-t:#CADDC1;
+  --sh:0 1px 2px rgba(0,0,0,.12); color-scheme:dark;
+}
+:root[data-theme=haze]{
+  --bg:#B7C3C5; --panel:#C8D2D3; --sunk:#ADBABD; --hov:#BFCACC; --ink:#13272E; --ink2:#1F343B; --mute:#2C4148; --faint:#33484F; --line:#9FB0B3; --line2:#A9B7BA;
+  --cardline:var(--line);
+  --pri:#0E4A53; --prit:#F2F6F6; --prih:#0A3A41; --focus:#0E4A53; --sel:#A5BEC2; --pri-tint:#B9C8CA; --pri-tint2:#A9BCBF;
+  --go:#F0C78C; --goh:#E8B96F; --on-go:#13272E;
+  --run:#1A4F59; --runt:#0A3A41; --runbg:#B3C9CC; --you:#5C3D0C; --yout:#4A3008; --youbg:#E3CC9E; --ok:#244D22; --okt:#1C3F1A; --okbg:#B9CDB4;
+  --bad:#7D2817; --badt:#6A1F11; --badbg:#D7C0B8; --wt:#3A4E55; --wtbg:#ADBABD;
+  --histbg:#B5C6C9; --histline:#8FA6AB;
+  --track:#A9B7BA; --tipbg:#13272E; --tipt:#EEF4F4;
+  --sh:none;
+  --o-do:#474D88; --o-sk:#7E3A4B; --o-sn:#285A6C; --o-al:#684F10; --o-am:#763F23; --o-ot:#45576A; --o-fo:#3A664A; --o-wd:#613F7B; --o-kw:#455C14;
+  --glow:transparent;
+  --blk-amber:#6E4A06; --blk-amber-t:#4A3008; --blk-rose:#8A2E1C; --blk-rose-t:#6A1F11; --blk-slate:#4B5F65; --blk-slate-t:#2C4148;
+  --blk-teal:#1F5C66; --blk-teal-t:#0E4A53; --blk-indigo:#3E4A86; --blk-indigo-t:#2E3870; --blk-green:#2E5B2B; --blk-green-t:#1C3F1A;
+  --wg1:#BFCACC; --sv-critical:#7D2817; --sv-high:#9E4620; --sv-medium:#7A5208; --sv-low:#4B5F65; --sv-info:#6F868C; --sv-none:var(--line);
+  --fo-compute:#31608D; --fo-storage:#5A4A96; --fo-network:#236B5E; --fo-idle:#9A4522;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif; color-scheme:light;
+}

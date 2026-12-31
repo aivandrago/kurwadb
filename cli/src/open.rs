@@ -55,7 +55,8 @@ pub fn copy_dir(src: &Path) -> Result<TempDir, String> {
     let rd = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
     for e in rd.flatten() {
         let n = e.file_name().to_string_lossy().to_string();
-        let keep = n == "snapshot" || (n.starts_with("wal-") && n.ends_with(".log")) || (n.starts_with("chain-") && n.ends_with(".log"));
+        let keep = n == "snapshot" || (n.starts_with("wal-") && n.ends_with(".log")) || (n.starts_with("chain-") && n.ends_with(".log"))
+            || ((n.starts_with("bodies-") || n.starts_with("exact-")) && n.ends_with(".seg"));
         if !keep || !e.file_type().map(|f| f.is_file()).unwrap_or(false) {
             continue;
         }

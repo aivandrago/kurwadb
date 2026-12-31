@@ -67,6 +67,8 @@ class Store {
     const { terms, ...rest } = q;
     return this.n.search(coll, { ...rest, ...(terms ? { text: termsText(terms) } : {}), vector: q.vector ? Array.from(q.vector) : undefined, filters: filters(q.filters) });
   }
+  /** The records whose words are closest to a text, best first (ADR 0022). */
+  alike(coll, q) { return this.n.alike(coll, q.terms ? termsText(q.terms) : q.text, filters(q.filters), q.k ?? 3, q.min ?? 0); }
   /** The context pack (ADR 0006): must-haves, then the sources fused by rank, deduplicated, within `budget`. */
   pack(q) { return this.n.pack(packIn(q)); }
   loadEmbedder(dir) { return this.n.loadEmbedder(dir); }
@@ -168,4 +170,7 @@ const setKeyHash = (key) => require('node:crypto').createHash('sha256').update(k
 /** `open({ dir })` or `open({ cluster: ['host:7700', ...] })`: the same methods, as promises (see cluster.js). */
 const open = (target) => require('./cluster.js').open(target);
 
-module.exports = { Store, seal, openSealed, setKeyHash, open, clusterFeatures: require('./cluster.js').clusterFeatures };
+/** The terms of a Russian and English text, for `terms` in `put` and `search`. */
+const termsRuEn = (text) => native.termsRuEn(text);
+
+module.exports = { Store, termsRuEn, seal, openSealed, setKeyHash, open, clusterFeatures: require('./cluster.js').clusterFeatures };

@@ -39,7 +39,8 @@ flowchart LR
 * **Records** live in collections: an id, a JSON body, indexed fields (service, task, kind, time …), optional text and
   an optional vector. All state is in memory, so reads do no I/O.
 * **Search** runs BM25 over the text index and a cosine scan over int8 vectors; from 5 000 vectors a binary-code
-  pre-filter picks the candidates the int8 scan rescores ([ADR 0020](adr/0020-vector-index.md)). When both are asked,
+  pre-filter picks the candidates the int8 scan rescores ([ADR 0020](adr/0020-vector-index.md)). The best few are scored again with 8 more bits a number from a
+  mapped file ([ADR 0023](adr/0023-exact-vectors.md)). When both are asked,
   the two rankings are fused by reciprocal rank (k = 60; from 5 000 records, each side's top N only). Filters use the
   secondary indexes first.
 * **Embeddings** come from a static model2vec model loaded from a directory (for example `potion-base-8M`): no

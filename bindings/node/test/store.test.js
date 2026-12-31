@@ -37,6 +37,9 @@ test('records: put, get, list, search, reopen', () => {
   s.close();
   s = Store.open(d);
   assert.deepEqual(s.search('facts', { text: 'grafana', k: 3 }).map((h) => h.id), [3]);
+  const [near] = s.alike('facts', { text: 'Kept elsewhere: Grafana dashboards!' });
+  assert.deepEqual([near.id, near.score], [3, 1]);
+  assert.deepEqual(s.alike('facts', { text: 'grafana', filters: { node: 'nowhere' } }), []);
   assert.equal(s.count('facts'), 3);
   assert.deepEqual(s.getBodies('facts', [2, 9]), ['{"x":2}']);
   s.close();

@@ -93,6 +93,8 @@ export interface Query {
   ef?: number;
 }
 export interface Hit { id: number; score: number; bm25?: number; cos?: number }
+/** One of `text` and `terms`. `k` 3 by default; `min`: nothing that shares less (0..1, default 0). */
+export interface AlikeQuery { text?: string; terms?: string[]; filters?: Query['filters']; k?: number; min?: number }
 export interface ListQuery { field: string; eq?: FieldValue; gte?: FieldValue; lte?: FieldValue; limit?: number; desc?: boolean }
 export interface CounterItem { name: string; delta: number; limit?: number; expiresAt?: number }
 export interface CounterResult { ok: boolean; values: number[]; refused?: number }
@@ -103,7 +105,7 @@ export interface SetEntry { at: number; exp: number; val?: string }
 export interface Verify { ok: boolean; rows: number; brokenAt?: number; reason?: string; from: number; checkpoints: number; unchecked: number }
 /** A checkpoint closed rows `..= seq`: `hash`/`at` of row `seq`, `id` = SHA-256 of its canonical text, `sig` = HMAC-SHA256 with key `keyId` (zeros when unsigned). */
 export interface Checkpoint { seq: number; hash: string; at: number; made: number; rows: number; prev: string; keyId: string; sig: string; id: string }
-export interface Stats { collections: number; docs: number; vectors: number; cacheEntries: number; counters: number; chains: number; chainRows: number; walBytes: number; chainBytes: number; generation: number; recoveredCut: number; lsn: number; v3: boolean; coldBytes: number; coldRamBytes: number; setKeys: number; /** Collections with a vector graph, the vectors in their graphs, bytes of all vectors and graphs. */ vectorGraphs: number; graphNodes: number; vectorBytes: number; /** Collections whose graph answers now (its recall, measured on a sample of the searches, holds); the lowest measured graph recall@10. */ graphsUsed: number; graphRecall: number; /** Collections whose graph was dropped for a measured recall below the line (built again at twice the size). */ graphsParked: number; /** Collections with the binary pre-filter on; its lowest measured recall@10 (1 before any measurement). */ prefilters: number; prefilterRecall: number }
+export interface Stats { collections: number; docs: number; vectors: number; cacheEntries: number; counters: number; chains: number; chainRows: number; walBytes: number; chainBytes: number; generation: number; recoveredCut: number; lsn: number; v3: boolean; coldBytes: number; coldRamBytes: number; setKeys: number; /** Collections with a vector graph, the vectors in their graphs, bytes of all vectors and graphs. */ vectorGraphs: number; graphNodes: number; vectorBytes: number; /** Bytes of the finer half of the vectors, in a mapped file (on disk, not in memory). */ vectorExactBytes: number; /** Collections whose graph answers now (its recall, measured on a sample of the searches, holds); the lowest measured graph recall@10. */ graphsUsed: number; graphRecall: number; /** Collections whose graph was dropped for a measured recall below the line (built again at twice the size). */ graphsParked: number; /** Collections with the binary pre-filter on; its lowest measured recall@10 (1 before any measurement). */ prefilters: number; prefilterRecall: number }
 
 export declare class Store {
   static open(dir: string, options?: OpenOptions): Store;
@@ -148,6 +150,10 @@ export declare class Store {
   ids(coll: string): number[];
   list(coll: string, q: ListQuery): number[];
   search(coll: string, q: Query): Hit[];
+  /** "Is this known already?": the records whose words are closest to a text, best first. `score` is what they share,
+   *  0..1 (1: the same words), rare words weigh more. Nothing is decided by it: records on one subject can be close and
+   *  still say different things (ADR 0022). */
+  alike(coll: string, q: AlikeQuery): { id: number; score: number }[];
   /** The context pack (ADR 0006): must-haves first, then the sources fused by rank with a weight per scope class,
    *  near-duplicates dropped (cosine, or SimHash without vectors), MMR order, greedy within `budget` tokens. */
   pack(q: PackQuery): Pack;
@@ -197,6 +203,9 @@ export declare class Store {
   stats(): Stats;
   close(): void;
 }
+/** The terms of a Russian and English text, each word stemmed by its script, stop words of both dropped: for `terms` in
+ *  `put` and `search`. The store's own analysis of `text` is English only and stays as it is. */
+export declare function termsRuEn(text: string): string[];
 /** The place of a key in a key set: SHA-256's first 32 hex digits (what `setScan` gives). */
 export declare function setKeyHash(key: string): string;
 

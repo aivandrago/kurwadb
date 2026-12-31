@@ -1,0 +1,30 @@
+[package]
+name = "kurwa-ui"
+version = "0.1.0"
+edition = "2021"
+description = "kurwa ui: your AI's memory on your own machine, a page to read and check it, and an MCP server for the AI."
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+kurwa-core = { path = "../core" }
+clap = { version = "4", features = ["derive", "env"] }
+libc = "0.2"
+regex = "1"
+# The signatures of connectors (Ed25519). It is in the program already, under rustls.
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# The page, its API and MCP on 127.0.0.1: small and blocking, no async runtime in the `kurwa` binary.
+tiny_http = { version = "0.12", default-features = false }
+unicode-normalization = "0.1"
+# Only to fetch the model when the person asks, and for --stdio.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# With ring, as in kurwa-server, and not aws-lc (a second library, in C).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+url = "2"
+percent-encoding = "2"
+
+[dev-dependencies]
+tempfile = "3"

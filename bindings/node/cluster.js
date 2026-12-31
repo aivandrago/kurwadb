@@ -239,6 +239,7 @@ class ClusterStore {
     const { terms, ...rest } = q;
     return this.call('search', [coll, { ...rest, ...(terms ? { text: termsText(terms) } : {}), vector: q.vector ? Array.from(q.vector) : undefined, filters: filters(q.filters) }], c);
   }
+  async alike(coll, q, c) { return this.call('alike', [coll, { text: q.terms ? termsText(q.terms) : q.text, filters: filters(q.filters), k: q.k ?? 3, min: q.min ?? 0 }], c); }
   /** The context pack (ADR 0006), answered by a replica from its state (consistency `c` as for reads). */
   async pack(q, c) { return this.call('pack', [packIn(q)], c); }
   async cacheGet(key, c) { return (await this.call('cacheGet', [key], c)) ?? undefined; }

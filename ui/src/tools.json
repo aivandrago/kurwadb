@@ -1,0 +1,227 @@
+[
+ {
+  "name": "search_memory",
+  "description": "Search the person's own memory: their facts and notes, in Russian and English. Use it before you answer about their work, projects, decisions or preferences.",
+  "annotations": {
+   "readOnlyHint": true
+  },
+  "inputSchema": {
+   "type": "object",
+   "required": [
+    "query"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "query": {
+     "type": "string",
+     "description": "What to look for."
+    },
+    "topic": {
+     "type": "string",
+     "description": "Only this topic and those under it: a key from list_topics."
+    },
+    "at": {
+     "type": "string",
+     "description": "What was true on a day, YYYY-MM-DD: only facts, also those that are over now."
+    },
+    "max_tokens": {
+     "type": "integer",
+     "minimum": 200,
+     "maximum": 20000,
+     "description": "The most to give back of the person's own memory (default 2000). What connectors hold about it comes on top, at most a quarter as much."
+    }
+   }
+  }
+ },
+ {
+  "name": "read_note",
+  "description": "The whole text of a note that a search result came from (its D number).",
+  "annotations": {
+   "readOnlyHint": true
+  },
+  "inputSchema": {
+   "type": "object",
+   "required": [
+    "id"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "e.g. D12"
+    }
+   }
+  }
+ },
+ {
+  "name": "list_topics",
+  "description": "The tree of topics, with how many facts and note parts each holds.",
+  "annotations": {
+   "readOnlyHint": true
+  },
+  "inputSchema": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {}
+  }
+ },
+ {
+  "name": "remember",
+  "description": "Propose a fact worth keeping: one plain statement that stays true after this conversation. The person confirms it. Say who said it and what it rests on when you know. Never a password, key or token.",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  },
+  "inputSchema": {
+   "type": "object",
+   "required": [
+    "text"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "text": {
+     "type": "string",
+     "description": "The fact, one statement."
+    },
+    "topic": {
+     "type": "string",
+     "description": "Where it belongs: a key from list_topics, or a path of names such as \"Work / Backups\" (made if missing)."
+    },
+    "said_by": {
+     "type": "string",
+     "description": "Who said it: a name, or \"you\" for the person themselves. Leave it out when it is your own conclusion."
+    },
+    "basis": {
+     "type": "array",
+     "maxItems": 10,
+     "description": "What it rests on. A quote is checked: it must be in the note word for word.",
+     "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "note": {
+        "type": "string",
+        "description": "A note, e.g. D12, together with quote."
+       },
+       "quote": {
+        "type": "string",
+        "description": "The sentence of that note that says it, copied exactly."
+       },
+       "fact": {
+        "type": "string",
+        "description": "A confirmed fact, e.g. F3."
+       },
+       "link": {
+        "type": "string",
+        "description": "An http(s) address. It is kept, not checked."
+       }
+      }
+     }
+    },
+    "true_from": {
+     "type": "string",
+     "description": "Since when it is true: a day, YYYY-MM-DD. Only if known."
+    },
+    "true_until": {
+     "type": "string",
+     "description": "From when it is no longer true: a day, YYYY-MM-DD. Only if known."
+    }
+   }
+  }
+ },
+ {
+  "name": "update_fact",
+  "description": "Propose a new text for a fact that is no longer right (its F number). The old one stays until the person confirms.",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  },
+  "inputSchema": {
+   "type": "object",
+   "required": [
+    "id",
+    "text"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "e.g. F7"
+    },
+    "text": {
+     "type": "string",
+     "description": "The new text."
+    },
+    "said_by": {
+     "type": "string",
+     "description": "Who said it: a name, or \"you\" for the person themselves. Leave it out when it is your own conclusion."
+    },
+    "basis": {
+     "type": "array",
+     "maxItems": 10,
+     "description": "What it rests on. A quote is checked: it must be in the note word for word.",
+     "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "note": {
+        "type": "string",
+        "description": "A note, e.g. D12, together with quote."
+       },
+       "quote": {
+        "type": "string",
+        "description": "The sentence of that note that says it, copied exactly."
+       },
+       "fact": {
+        "type": "string",
+        "description": "A confirmed fact, e.g. F3."
+       },
+       "link": {
+        "type": "string",
+        "description": "An http(s) address. It is kept, not checked."
+       }
+      }
+     }
+    },
+    "true_from": {
+     "type": "string",
+     "description": "The day it changed: a day, YYYY-MM-DD (default: the day the person confirms)."
+    }
+   }
+  }
+ },
+ {
+  "name": "forget_fact",
+  "description": "Ask the person to retire a fact that is wrong or out of date (its F number).",
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  },
+  "inputSchema": {
+   "type": "object",
+   "required": [
+    "id",
+    "why"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "e.g. F7"
+    },
+    "why": {
+     "type": "string",
+     "description": "Why it should go."
+    },
+    "until": {
+     "type": "string",
+     "description": "The day it stopped being true: a day, YYYY-MM-DD (default today)."
+    },
+    "never_true": {
+     "type": "boolean",
+     "description": "It was wrong from the start."
+    }
+   }
+  }
+ }
+]

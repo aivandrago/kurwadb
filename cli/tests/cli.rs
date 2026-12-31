@@ -278,3 +278,43 @@ fn runs_next_to_a_busy_writer() {
     assert_eq!(s.count("rec.facts") as u64, written);
     assert!(s.chain_verify("audit").unwrap().ok);
 }
+
+/// `kurwa ui` is all in this one file: it starts without any other program, answers, and stops when it is told to.
+#[cfg(feature = "ui")]
+#[test]
+fn ui_runs_alone() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("memory");
+    let ui = |more: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_kurwa"));
+        c.args(["ui", "--no-open", "--dir"]).arg(&dir).args(more).env_clear().env("HOME", d.path()).env("PATH", "/nowhere");
+        c
+    };
+    let mut p = ui(&["--port", "0"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut out = BufReader::new(p.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    let host = line.trim().rsplit("http://").next().unwrap().trim_end_matches('/').to_string();
+    let mut c = std::net::TcpStream::connect(&host).unwrap();
+    let body = r#"{"text":"It runs alone"}"#;
+    write!(c, "POST /api/facts HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut a = String::new();
+    c.read_to_string(&mut a).unwrap();
+    assert!(a.starts_with("HTTP/1.1 200") && a.contains("It runs alone"), "{a}");
+    // a second start finds the first; --stdio reaches it
+    let again = ui(&[]).output().unwrap();
+    assert!(String::from_utf8_lossy(&again.stdout).contains(&format!("It runs already: http://{host}/")));
+    let mut s = ui(&["--stdio"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    s.stdin.take().unwrap().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}\n").unwrap();
+    assert!(String::from_utf8_lossy(&s.wait_with_output().unwrap().stdout).contains("\"id\":5"));
+    // Ctrl+C: the note goes, the fact stays
+    assert!(dir.join("ui.json").exists());
+    unsafe { libc::kill(p.id() as i32, libc::SIGINT) };
+    assert!(p.wait().unwrap().success());
+    assert!(!dir.join("ui.json").exists());
+    let o = Command::new(env!("CARGO_BIN_EXE_kurwa")).args(["-d"]).arg(&dir).args(["ls", "mem.items", "--preview"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&o.stdout).contains("It runs alone"));
+    let bad = ui(&["--port", "70000"]).output().unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}

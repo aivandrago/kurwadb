@@ -16,7 +16,7 @@ devops-operator ("dop"), an AI DevOps agent.
 | Data | typed records with secondary and composite indexes, BM25 full-text, int8 vectors with hybrid search and an in-process static embedding model, TTL cache, fail-closed counters, hash-chained streams, key sets, a context pack (musts, fused rankings, diversity, dedupe, token budget; [ADR 0006](docs/adr/0006-context-pack.md)) |
 | Writes | transactions, unique constraints, record TTL, sequences, migrations, sealed values |
 | Durability | write-ahead log + snapshots, fsync before acknowledging counters and chains, one writer process per directory |
-| Interfaces | in-process API (Rust, Node), read-only CLI; cluster mode: `kurwa-server` (Raft, mutual TLS, change feed, encrypted backups to S3) behind the same Node API |
+| Interfaces | in-process API (Rust, Node), read-only CLI, a local memory for your AI with a page and MCP ([`ui/`](ui/README.md)); cluster mode: `kurwa-server` (Raft, mutual TLS, change feed, encrypted backups to S3) behind the same Node API |
 
 * **Built** ([ADR index](docs/adr/README.md)): the store for dop (0004), read-only inspection (0005), the vector index
   with a binary pre-filter and int8 rescoring (0020), and the store features of phase 3, step 0 (0017).
@@ -103,6 +103,7 @@ const s = Store.open('./memory');                       // one process per direc
 s.put('facts', { id: 1, body: '{"source":"runbook"}', fields: { service: 'web' },
                  text: 'Restart the web service with systemctl' });
 s.search('facts', { text: 'restart web', filters: { service: 'web' }, k: 3 });  // [{ id: 1, score, bm25 }]
+s.alike('facts', { text: 'The web service is restarted with systemctl' });      // known already? [{ id: 1, score }], score 0..1 (ADR 0022)
 s.counterAdd([{ name: 'spend:day', delta: 120, limit: 5000 }]);  // refused over the limit, never half-applied
 s.chainAppend('audit', { at: Date.now(), actor: 'agent', kind: 'run', data: 'kubectl get pods' });
 ```

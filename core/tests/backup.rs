@@ -136,3 +136,26 @@ fn says_whether_a_writer_has_it_open() {
     drop(s);
     assert!(!Store::is_locked(d.path()).unwrap());
 }
+
+#[test]
+fn the_finer_half_of_the_vectors_is_copied_too() {
+    let d = tempfile::tempdir().unwrap();
+    let (dir, copy) = (d.path().join("s"), d.path().join("copy"));
+    let s = Store::open(&dir, opts(64 << 20)).unwrap();
+    let vec_of = |i: u64| -> Vec<f32> { (0..32u64).map(|j| ((i * 37 + j * j * 11) % 101) as f32 - 50.0).collect() };
+    for i in 1..=200 {
+        s.put("v", i, DocIn { vector: Some(vec_of(i)), ..Default::default() }).unwrap();
+    }
+    s.compact().unwrap();
+    // one more in the log only
+    s.put("v", 201, DocIn { vector: Some(vec_of(201)), ..Default::default() }).unwrap();
+    let r = Store::backup(&dir, &copy).unwrap();
+    assert!(r.files.iter().any(|f| f.0.starts_with("exact-")), "{:?}", r.files);
+    let c = Store::open(&copy, opts(64 << 20)).unwrap();
+    assert_eq!(c.stats().vector_exact_bytes, 200 * 36);
+    for i in [1, 100, 201] {
+        let q = Query { vector: Some(vec_of(i)), k: 3, ..Default::default() };
+        let hits = |s: &Store| s.search("v", &q).unwrap().iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>();
+        assert_eq!(hits(&s), hits(&c));
+    }
+}

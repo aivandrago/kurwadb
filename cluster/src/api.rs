@@ -620,6 +620,11 @@ pub fn read(store: &k::Store, m: &str, a: &[Value], keys: &dyn Fn(&str) -> Optio
             json!(store.list(&s(a, 0, "collection")?, &os(q, "field").unwrap_or_default(), lo, hi, q.get("limit").and_then(Value::as_u64).unwrap_or(1000) as usize, ob(q, "desc")))
         }
         "pack" => pack_json(&store.pack(&pack_query(arg(a, 0))?)?),
+        "alike" => {
+            let q = arg(a, 1);
+            let v = store.alike(&s(a, 0, "collection")?, &os(q, "text").unwrap_or_default(), &filters_of(q.get("filters"))?, q.get("k").and_then(Value::as_u64).unwrap_or(3) as usize, q.get("min").and_then(Value::as_f64).unwrap_or(0.0) as f32);
+            Value::Array(v.into_iter().map(|(id, score)| json!({"id": id, "score": score})).collect())
+        }
         "search" => {
             let q = arg(a, 1);
             let filters = filters_of(q.get("filters"))?;
@@ -698,7 +703,7 @@ pub fn read(store: &k::Store, m: &str, a: &[Value], keys: &dyn Fn(&str) -> Optio
         "migrations" => json!(store.migrations().into_iter().map(|(n, v, at)| json!({"name": n, "version": v, "at": at})).collect::<Vec<_>>()),
         "stats" => {
             let st = store.stats();
-            json!({"collections": st.collections, "docs": st.docs, "vectors": st.vectors, "cacheEntries": st.cache_entries, "counters": st.counters, "chains": st.chains, "chainRows": st.chain_rows, "walBytes": st.wal_bytes, "chainBytes": st.chain_bytes, "generation": st.generation, "recoveredCut": st.recovered_cut, "lsn": st.lsn, "v3": st.v3, "coldBytes": st.cold_bytes, "coldRamBytes": st.cold_ram_bytes, "setKeys": st.set_keys, "vectorGraphs": st.vector_graphs, "graphNodes": st.graph_nodes, "vectorBytes": st.vector_bytes, "graphsUsed": st.graphs_used, "graphRecall": st.graph_recall, "graphsParked": st.graphs_parked, "prefilters": st.prefilters, "prefilterRecall": st.prefilter_recall})
+            json!({"collections": st.collections, "docs": st.docs, "vectors": st.vectors, "cacheEntries": st.cache_entries, "counters": st.counters, "chains": st.chains, "chainRows": st.chain_rows, "walBytes": st.wal_bytes, "chainBytes": st.chain_bytes, "generation": st.generation, "recoveredCut": st.recovered_cut, "lsn": st.lsn, "v3": st.v3, "coldBytes": st.cold_bytes, "coldRamBytes": st.cold_ram_bytes, "setKeys": st.set_keys, "vectorGraphs": st.vector_graphs, "graphNodes": st.graph_nodes, "vectorBytes": st.vector_bytes, "vectorExactBytes": st.vector_exact_bytes, "graphsUsed": st.graphs_used, "graphRecall": st.graph_recall, "graphsParked": st.graphs_parked, "prefilters": st.prefilters, "prefilterRecall": st.prefilter_recall})
         }
         "setScan" => {
             let mut out = Vec::new();

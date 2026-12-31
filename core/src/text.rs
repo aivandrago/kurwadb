@@ -70,6 +70,33 @@ impl Analyzer {
     }
 }
 
+/// The terms of a text in Russian and English: every word stemmed by the Snowball stemmer of its script (Cyrillic:
+/// Russian, with `ё` read as `е`; the rest: English), the stop words of both languages dropped. For a caller that
+/// indexes and asks with given terms (`TERMS`); the store's own analysis (`Analyzer`) is not changed by it, so indexes
+/// saved with that one stay right.
+pub fn terms_ru_en(text: &str) -> Vec<String> {
+    let (ru, en) = (Stemmer::create(Algorithm::Russian), Stemmer::create(Algorithm::English));
+    let mut out = Vec::new();
+    for w in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if w.chars().count() < 2 {
+            continue;
+        }
+        let w = w.to_lowercase().replace('ё', "е");
+        if STOP.contains(&w.as_str()) || STOP_RU.contains(&w.as_str()) {
+            continue;
+        }
+        let cyrillic = w.chars().any(|c| ('а'..='я').contains(&c));
+        out.push(if cyrillic { ru.stem(&w) } else { en.stem(&w) }.into_owned());
+    }
+    out
+}
+
+const STOP_RU: &[&str] = &[
+    "во", "не", "на", "но", "из", "за", "от", "до", "по", "ко", "об", "же", "бы", "ли", "ни", "да", "мы", "вы", "он", "ее", "их", "то", "та", "те",
+    "что", "как", "это", "или", "для", "при", "его", "она", "оно", "они", "так", "уже", "еще", "где", "кто", "чем", "был", "без", "под", "над", "про",
+    "нас", "нам", "вас", "вам", "мне", "меня", "этот", "эта", "эти", "того", "тоже", "если", "когда", "была", "было", "были", "есть", "быть", "чтобы",
+];
+
 #[derive(Default)]
 pub struct Index {
     vocab: HashMap<String, u32>,
@@ -215,9 +242,43 @@ impl Index {
         touched.into_iter().filter(|&s| keep(self.ids[s as usize])).map(|s| (self.ids[s as usize], acc[s as usize])).collect()
     }
 
+    /// How much of their words a text and each document share (of those that share any and pass `keep`): the weight of
+    /// the shared terms over the weight of all terms of either, 0..=1; 1 is the same set of terms. A term weighs its
+    /// rarity in this index (BM25's IDF, a term no document has is the rarest), so two texts are not alike for the words
+    /// everything here has. Order, repeats and the weights of a document's parts do not count.
+    pub fn alike(&self, a: &Analyzer, text: &str, keep: &dyn Fn(u64) -> bool) -> Vec<(u64, f32)> {
+        let n = self.slot.len() as f64;
+        let idf = |df: usize| ((n - df as f64 + 0.5) / (df as f64 + 0.5) + 1.0).ln();
+        let mut terms = a.terms(text);
+        terms.sort_unstable();
+        terms.dedup();
+        let mut mine = 0f64;
+        let mut acc: HashMap<u32, f64> = HashMap::new();
+        for t in &terms {
+            let p: &[(u32, f32)] = self.vocab.get(t).map_or(&[], |&i| &self.post[i as usize]);
+            let w = idf(p.len());
+            mine += w;
+            for &(s, _) in p {
+                *acc.entry(s).or_default() += w;
+            }
+        }
+        acc.into_iter()
+            .filter(|&(s, _)| keep(self.ids[s as usize]))
+            .map(|(s, both)| {
+                // summed in term order, so that the same text gives the same number whatever order it was indexed in
+                let mut ws: Vec<f64> = self.of[s as usize].iter().map(|&t| idf(self.post[t as usize].len())).collect();
+                ws.sort_unstable_by(f64::total_cmp);
+                let theirs: f64 = ws.iter().sum();
+                (self.ids[s as usize], (both / (mine + theirs - both)).clamp(0.0, 1.0) as f32)
+            })
+            .collect()
+    }
+
     pub fn encode(&self, w: &mut W) {
-        w.uv(self.terms.len() as u64);
-        for (t, p) in self.terms.iter().zip(&self.post) {
+        // a term no document has any more is not written: a deleted record leaves no word of it in the snapshot
+        let live = || self.terms.iter().zip(&self.post).filter(|(_, p)| !p.is_empty());
+        w.uv(live().count() as u64);
+        for (t, p) in live() {
             w.str(t).uv(p.len() as u64);
             for (s, f) in p {
                 w.uv(*s as u64).f32(*f);
@@ -285,6 +346,22 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_document_leaves_no_word_in_the_encoding() {
+        let a = Analyzer::default();
+        let mut i = Index::default();
+        i.put(&a, 1, &[(1.0, "zanzibar deploy".into())]);
+        i.put(&a, 2, &[(1.0, "deploy worker".into())]);
+        i.remove(1);
+        let mut w = W::default();
+        i.encode(&mut w);
+        assert!(!w.0.windows(8).any(|x| x == b"zanzibar"));
+        let mut j = Index::decode(&mut R::new(&w.0)).unwrap();
+        assert_eq!(j.scores(&a, "worker deploy", &|_| true), i.scores(&a, "worker deploy", &|_| true));
+        j.put(&a, 3, &[(1.0, "zanzibar".into())]);
+        assert_eq!(j.scores(&a, "zanzibar", &|_| true)[0].0, 3);
+    }
+
+    #[test]
     fn rarer_terms_score_higher_and_the_index_round_trips() {
         let a = Analyzer::default();
         let mut i = Index::default();
@@ -306,5 +383,27 @@ mod tests {
         let mut j = j;
         j.remove(4);
         assert!(!m(j.scores(&a, "runbook", &|_| true)).contains_key(&4));
+    }
+}
+
+#[cfg(test)]
+mod ru_en_tests {
+    use super::*;
+
+    #[test]
+    fn russian_and_english_forms_meet() {
+        let same = |a: &str, b: &str| assert_eq!(terms_ru_en(a), terms_ru_en(b), "{a} / {b}");
+        same("бэкап", "бэкапы");
+        same("резервная копия", "резервной копии");
+        same("всё ещё", "все еще");
+        same("Deploying the services", "deploy service");
+        assert_eq!(terms_ru_en("что это и как"), Vec::<String>::new());
+        // a mixed text: each word by its own script
+        assert_eq!(terms_ru_en("настройки nginx"), [terms_ru_en("настройка"), terms_ru_en("nginx")].concat());
+    }
+
+    #[test]
+    fn the_stores_own_analysis_is_as_it_was() {
+        assert_eq!(Analyzer::default().terms("бэкапы Deploying"), ["бэкапы", "deploy"]);
     }
 }

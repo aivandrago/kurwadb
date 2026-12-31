@@ -13,13 +13,20 @@ const { open, crc32, clusterFeatures } = require('../cluster.js');
 
 const BIN = process.env.KURWA_SERVER;
 
-const freePort = () => new Promise((res) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+// all of them held at once: ports asked for one after another can repeat, and the second server then does not start
+const freePorts = async (n) => {
+  const held = await Promise.all(Array.from({ length: n }, () => new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => res(s)); })));
+  const ports = held.map((s) => s.address().port);
+  await Promise.all(held.map((s) => new Promise((res) => s.close(res))));
+  return ports;
+};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function cluster(n = 3, extra = []) {
   const root = mkdtempSync(join(tmpdir(), 'kurwa-cl-'));
   const ports = [];
-  for (let i = 0; i < n; i++) ports.push({ client: await freePort(), peer: await freePort(), http: await freePort() });
+  const free = await freePorts(3 * n);
+  for (let i = 0; i < n; i++) ports.push({ client: free[3 * i], peer: free[3 * i + 1], http: free[3 * i + 2] });
   const peers = ports.map((p) => `127.0.0.1:${p.peer}`).join(',');
   const procs = [];
   for (let i = n - 1; i >= 0; i--) {
@@ -77,6 +84,7 @@ test('the same calls give the same answers embedded and on a cluster', { skip: !
       out.getJson = await s.getJson('tasks', [3, 1, 42]);
       out.getBodies = await s.getBodies('tasks', [2]);
       out.search = (await s.search('tasks', { text: 'api helm', k: 2 })).map((h) => h.id);
+      out.alike = [await s.alike('tasks', { text: 'the api, deployed with helm' }), await s.alike('tasks', { terms: ['nginx', 'web'], filters: { state: 'open' }, k: 1, min: 0.1 }), await s.alike('tasks', { text: 'nothing here' })];
       out.version = await s.version('tasks', 1);
       out.dupe = await s.put('tasks', [{ id: 4, body: '{}', fields: { key: 'k1' } }]).then(() => 'ok', (e) => e.message.split(':')[0]);
       out.txnOk = await s.txn([{ put: 'tasks', record: { id: 5, body: '{"t":5}', fields: { key: 'k5', state: 'open', at: 50 } } }, { counter: { name: 'made', delta: 1 } }], [{ coll: 'tasks', id: 5, absent: true }]);
@@ -101,6 +109,7 @@ test('the same calls give the same answers embedded and on a cluster', { skip: !
     const a = plain(await run(local));
     const b = plain(await run(remote));
     assert.deepEqual(b, a);
+    assert.deepEqual(a.alike.map((x) => x.map((h) => h.id)), [[1], [2], []]);
     assert.equal(a.dupe, 'KURWA_CONFLICT');
     assert.deepEqual(a.counter[1].ok, false);
 

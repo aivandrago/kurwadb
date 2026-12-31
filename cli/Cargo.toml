@@ -11,12 +11,15 @@ name = "kurwa"
 path = "src/main.rs"
 
 [features]
-default = ["tui"]
+default = ["tui", "ui"]
 # The keyboard-only terminal view (`kurwa tui`).
 tui = ["dep:ratatui"]
+# `kurwa ui`: the memory of an AI, with its page and MCP server.
+ui = ["dep:kurwa-ui"]
 
 [dependencies]
 kurwa-core = { path = "../core" }
+kurwa-ui = { path = "../ui", optional = true }
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1"
 libc = "0.2"

@@ -1,0 +1,37 @@
+--- a/knowledge-tree.js
++++ b/knowledge-tree.js
+@@ -14,6 +14,8 @@
+ // Uses the page's helpers (h, ico, api, shell, route, knowledgeTabs, factForm, knodeBody, …), read when it runs.
+ (() => {
+   'use strict';
++  // what another page than dop's says differently: icons and colours by kind, the intro line, the heading
++  const HOST = window.KTREE_HOST || {};
+   const SAT = ['repo', 'env', 'cloud'];
+   const BIG = 80;
+   const WIDE = 12;
+@@ -32,6 +34,7 @@
+     runner: 'M5 3l8 5-8 5z',
+   };
+   const KCOLOUR = { company: 'var(--ink)', department: 'var(--blk-teal)', team: 'var(--o-al)', service: 'var(--run)', repo: 'var(--o-ot)', env: 'var(--o-ot)', cloud: 'var(--o-ot)', host: 'var(--o-do)', cluster: 'var(--o-do)', runner: 'var(--o-al)' };
++  Object.assign(KICON, HOST.icons); Object.assign(KCOLOUR, HOST.colours);
+   const CHEV = 'M6 4l4 4-4 4';
+   const css = `
+ /* the block around the tree scrolls sideways for other pages; here it would stop the tree from staying in view */
+@@ -792,7 +795,7 @@
+     if (!mounted) {
+       S.h2 = h('h2', { 'data-tone': 'slate', 'data-blk': 'tree' }, 'The tree');
+       shell([knowledgeTabs('tree', v.proposed.length),
+-        h('p', { class: 'sub kt-intro' }, `What the team knows, on a tree: company → department → team → service → repository, environment, cloud account. Every fact and every document chunk sits on one node. A step of a task gets the facts and docs of its service, the always-given facts above it and the best hits of the services it depends on, up to ${v.budget} tokens (`, h('a', { href: '#settings/finance/spend' }, 'the budget'), ').'),
++        h('p', { class: 'sub kt-intro' }, HOST.intro ? [HOST.intro] : [`What the team knows, on a tree: company → department → team → service → repository, environment, cloud account. Every fact and every document chunk sits on one node. A step of a task gets the facts and docs of its service, the always-given facts above it and the best hits of the services it depends on, up to ${v.budget} tokens (`, h('a', { href: '#settings/finance/spend' }, 'the budget'), ').']),
+         S.h2, S.root,
+         v.scratch.length ? h('p', { class: 'muted' }, `Task scratchpads: ${v.scratch.map((s) => s.node.slice(5)).join(', ')}`) : null]);
+       drawRowsSum();
+@@ -812,7 +815,7 @@
+       });
+     }
+   }
+-  function drawRowsSum() { if (S.h2) { const svc = S.v.nodes.filter((n) => n.kind === 'service').length; S.h2.textContent = `The tree (${many(svc, 'service')})`; } }
++  function drawRowsSum() { if (S.h2 && HOST.heading) S.h2.textContent = HOST.heading(S.v); else if (S.h2) { const svc = S.v.nodes.filter((n) => n.kind === 'service').length; S.h2.textContent = `The tree (${many(svc, 'service')})`; } }
+ 
+   window.dopKTree = { view, state: () => ({ ...S.st, open: [...S.st.open], shut: [...S.st.shut], drawMs: S.drawMs, shown: S.flat.length }) };
+ })();

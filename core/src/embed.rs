@@ -6,6 +6,9 @@
 //! (one F32 or F16 tensor, `[pieces, dim]`), e.g. minishlab/potion-base-8M (MIT licence, 256 numbers, 30 MB).
 //! The tokenizer is BERT's (uncased): clean, split CJK, strip accents, lower case, split on spaces and punctuation,
 //! then greedy longest-match WordPiece with `##` continuations; unknown pieces are dropped, as model2vec does.
+//!
+//! A directory whose `tokenizer.json` has a Unigram model (minishlab/potion-multilingual-128M: 101 languages, MIT
+//! licence, 256 numbers, 512 MB) is read with that tokenizer instead; it needs no `vocab.txt`.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -15,6 +18,7 @@ use memmap2::Mmap;
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::unigram::Unigram;
 use crate::Error;
 
 enum Dtype {
@@ -22,9 +26,14 @@ enum Dtype {
     F16,
 }
 
+enum Tok {
+    /// The pieces, and the unknown one.
+    WordPiece(HashMap<String, u32>, Option<u32>),
+    Unigram(Box<Unigram>),
+}
+
 pub struct Embedder {
-    vocab: HashMap<String, u32>,
-    unk: Option<u32>,
+    tok: Tok,
     map: Mmap,
     offset: usize,
     rows: usize,
@@ -67,15 +76,43 @@ fn is_punct(c: char) -> bool {
     c.is_ascii_punctuation() || (!c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace() && !is_combining_mark(c))
 }
 
+/// The tokenizer of a model's directory, how many pieces it has, and their median length.
+fn tokenizer(dir: &Path) -> Result<(Tok, usize, usize), Error> {
+    let vp = dir.join("vocab.txt");
+    let tp = dir.join("tokenizer.json");
+    // a WordPiece model may come with both files; vocab.txt is enough for it
+    let raw = if tp.exists() { std::fs::read(&tp).map_err(|e| Error::io(&tp, e))? } else { vec![] };
+    if !raw.is_empty() && (!vp.exists() || is_unigram(&raw)) {
+        let t = Unigram::parse(&raw)?;
+        let (n, median) = (t.len(), t.median);
+        return Ok((Tok::Unigram(Box::new(t)), n, median));
+    }
+    let text = std::fs::read_to_string(&vp).map_err(|e| Error::io(&vp, e))?;
+    let tokens: Vec<&str> = text.lines().collect();
+    let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.to_string(), i as u32)).collect();
+    let mut lens: Vec<usize> = tokens.iter().map(|t| t.chars().count()).collect();
+    lens.sort_unstable();
+    let median = lens.get(lens.len() / 2).copied().unwrap_or(4).max(1);
+    let unk = vocab.get("[UNK]").copied();
+    Ok((Tok::WordPiece(vocab, unk), tokens.len(), median))
+}
+
+fn is_unigram(tokenizer_json: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct M {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct T {
+        model: M,
+    }
+    serde_json::from_slice::<T>(tokenizer_json).is_ok_and(|t| t.model.kind.as_deref() == Some("Unigram"))
+}
+
 impl Embedder {
     pub fn load(dir: &Path) -> Result<Embedder, Error> {
-        let vp = dir.join("vocab.txt");
-        let text = std::fs::read_to_string(&vp).map_err(|e| Error::io(&vp, e))?;
-        let tokens: Vec<&str> = text.lines().collect();
-        let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.to_string(), i as u32)).collect();
-        let mut lens: Vec<usize> = tokens.iter().map(|t| t.chars().count()).collect();
-        lens.sort_unstable();
-        let median = lens.get(lens.len() / 2).copied().unwrap_or(4).max(1);
+        let (tok, pieces, median) = tokenizer(dir)?;
         let mp = dir.join("model.safetensors");
         let f = File::open(&mp).map_err(|e| Error::io(&mp, e))?;
         // Safety: the file is opened read-only and only read; a model file changed under a running process is not supported.
@@ -114,11 +151,10 @@ impl Embedder {
         if offs[1] - offs[0] != rows * dim * width || offset + rows * dim * width > map.len() {
             return Err(Error::Invalid("the tensor size does not match its shape".into()));
         }
-        if rows != tokens.len() {
-            return Err(Error::Invalid(format!("vocab.txt has {} pieces and the model {rows}", tokens.len())));
+        if rows != pieces {
+            return Err(Error::Invalid(format!("the tokenizer has {pieces} pieces and the model {rows}")));
         }
-        let unk = vocab.get("[UNK]").copied();
-        Ok(Embedder { vocab, unk, map, offset, rows, dim, dtype, max_chars: 512 * median, max_tokens: 512 })
+        Ok(Embedder { tok, map, offset, rows, dim, dtype, max_chars: 512 * median, max_tokens: 512 })
     }
 
     /// BERT normalization and pre-tokenization: the words and punctuation marks of a text.
@@ -163,6 +199,15 @@ impl Embedder {
 
     /// Word-piece ids of a text, unknown pieces dropped.
     pub fn ids(&self, text: &str) -> Vec<u32> {
+        let (vocab, unk) = match &self.tok {
+            Tok::WordPiece(v, u) => (v, *u),
+            Tok::Unigram(t) => {
+                let cut = text.char_indices().nth(self.max_chars).map_or(text.len(), |x| x.0);
+                let mut ids = t.ids(&text[..cut]);
+                ids.truncate(self.max_tokens);
+                return ids;
+            }
+        };
         let mut ids = Vec::new();
         let mut piece = String::new();
         for w in self.words(text) {
@@ -182,7 +227,7 @@ impl Embedder {
                         piece.push_str("##");
                     }
                     piece.extend(&chars[start..end]);
-                    if let Some(&id) = self.vocab.get(&piece) {
+                    if let Some(&id) = vocab.get(&piece) {
                         found = Some(id);
                         break;
                     }
@@ -200,7 +245,7 @@ impl Embedder {
                 }
             }
             if ok {
-                ids.extend(word.into_iter().filter(|i| Some(*i) != self.unk));
+                ids.extend(word.into_iter().filter(|i| Some(*i) != unk));
             }
         }
         ids.truncate(self.max_tokens);

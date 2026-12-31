@@ -17,6 +17,8 @@ pub mod chain;
 pub mod codes;
 #[cfg(feature = "embed")]
 pub mod embed;
+#[cfg(feature = "embed")]
+mod unigram;
 pub mod enc;
 pub mod hnsw;
 pub mod keyset;
@@ -27,6 +29,7 @@ pub mod schema;
 pub mod sealed;
 pub mod text;
 pub mod txn;
+mod exact;
 pub mod vector;
 
 pub use pack::{Class, Pack, PackItem, PackMust, PackQuery, PackSource, Why};
@@ -279,6 +282,8 @@ pub struct Stats {
     pub graph_nodes: usize,
     /// Bytes held by the vectors of all collections and their graphs.
     pub vector_bytes: u64,
+    /// Bytes of the finer half of the vectors, in a mapped file (ADR 0023): on disk, not in memory.
+    pub vector_exact_bytes: u64,
     /// Collections whose graph answers searches now (its measured recall holds), and the lowest measured recall@10 of
     /// any graph (1.0 when no graph has been measured yet).
     pub graphs_used: usize,
@@ -757,6 +762,21 @@ const SEG_HEADER: u64 = 12;
 
 fn seg_name(gen: u64) -> String {
     format!("bodies-{gen:08}.seg")
+}
+
+static PARALLEL_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(20_000);
+
+/// A hybrid search runs its two halves at the same time from this many vectors on (default 20,000); tests and
+/// measurements set it.
+#[doc(hidden)]
+pub fn set_parallel_min(n: usize) {
+    PARALLEL_MIN.store(n, Ordering::Relaxed);
+}
+
+/// CPUs this process may use (read once: on Linux it reads the cgroup's files).
+fn cores() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
 static COLD_DELTA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(4 << 20);
@@ -1250,8 +1270,9 @@ impl Inner {
             wr(&mut *out, &mut w, &mut h, false)?;
         }
         wr(&mut *out, &mut w, &mut h, true)?;
-        out.write_all(&h.finalize().to_le_bytes()).map_err(|e| Error::Io(e.to_string()))?;
-        Ok(SnapLayout { seg: seg_len_crc, locs })
+        let crc = h.finalize();
+        out.write_all(&crc.to_le_bytes()).map_err(|e| Error::Io(e.to_string()))?;
+        Ok(SnapLayout { seg: seg_len_crc, locs, crc })
     }
 
     fn load_snapshot(&mut self, b: &[u8], path: &Path) -> Result<(), Error> {
@@ -1275,7 +1296,8 @@ impl Inner {
         }
         // the decode reads the file again from the start
         done(0);
-        if h.finalize() != u32::from_le_bytes(crc.try_into().unwrap()) {
+        let crc = u32::from_le_bytes(crc.try_into().unwrap());
+        if h.finalize() != crc {
             return Err(Error::Corrupt(format!("{}: checksum does not match", path.display())));
         }
         let mut r = R::new(&body[4..]);
@@ -1296,6 +1318,8 @@ impl Inner {
             let sp = path.parent().unwrap_or(Path::new(".")).join(seg_name(self.gen));
             self.seg = Some(open_seg(&sp, self.gen, len, crc)?);
         }
+        // the finer half of the vectors, when the build that wrote this snapshot kept it (ADR 0023)
+        let mut fine = exact::open(&path.parent().unwrap_or(Path::new(".")).join(exact::name(self.gen)), self.gen, crc).unwrap_or_default();
         let seg_len = self.seg.as_ref().map_or(0, |s| s.map.len() as u64);
         for op in decode_ops(r.bytes()?)? {
             self.apply(op);
@@ -1349,6 +1373,7 @@ impl Inner {
             c.fts = text::Index::decode(&mut r)?;
             done(4 + r.pos);
             c.vec = vector::Flat::decode(&mut r)?;
+            c.vec.set_exact(fine.remove(&name));
             if v5 {
                 c.vec.decode_graph(&mut r)?;
             }
@@ -1409,12 +1434,24 @@ impl Inner {
                 f.sync_all().map_err(|e| Error::io(&snap_tmp, e))?;
             }
             drop(f);
+            // the finer half of the vectors, before the snapshot it belongs to: a crash in between leaves a file of a
+            // generation that never was, removed at the next open
+            let parts: Vec<exact::Part> = self.colls.iter().filter_map(|(n, c)| c.vec.exact_part(n)).collect();
+            let mut fine = HashMap::new();
+            if !parts.is_empty() {
+                let p = self.dir.join(exact::name(gen));
+                let tmp = p.with_extension("tmp");
+                exact::write(&tmp, gen, layout.crc, &parts, durable)?;
+                std::fs::rename(&tmp, &p).map_err(|e| Error::io(&p, e))?;
+                sync_dir(&self.dir)?;
+                fine = exact::open(&p, gen, layout.crc).ok_or_else(|| Error::Corrupt(format!("{}: does not read back", p.display())))?;
+            }
             std::fs::rename(&snap_tmp, &snap_path).map_err(|e| Error::io(&snap_path, e))?;
             sync_dir(&self.dir)?;
-            Ok::<_, Error>((l, seg, layout.locs))
+            Ok::<_, Error>((l, seg, layout.locs, fine))
         })();
         match res {
-            Ok((l, new_seg, locs)) => {
+            Ok((l, new_seg, locs, mut fine)) => {
                 let old = self.dir.join(wal_name(self.gen));
                 let old_seg = self.dir.join(seg_name(self.gen));
                 self.wal = Some(l);
@@ -1422,6 +1459,10 @@ impl Inner {
                 self.group_dirty = false;
                 let _ = std::fs::remove_file(old);
                 let _ = std::fs::remove_file(old_seg);
+                let _ = std::fs::remove_file(self.dir.join(exact::name(gen - 1)));
+                for (n, c) in self.colls.iter_mut() {
+                    c.vec.set_exact(fine.remove(n));
+                }
                 // the bodies of cold collections now live in the new segment: memory keeps their place only
                 self.seg = new_seg;
                 for (name, l) in locs {
@@ -1606,6 +1647,8 @@ const SNAP_MAGIC_V5: &[u8; 4] = b"KWS5";
 struct SnapLayout {
     seg: Option<(u64, u32)>,
     locs: Vec<(String, Vec<(u64, u64, u32)>)>,
+    /// The snapshot's own checksum.
+    crc: u32,
 }
 /// A snapshot is checked and read in steps of this size; the steps behind are released.
 const SNAP_STEP: usize = 8 << 20;
@@ -1811,7 +1854,9 @@ impl Store {
         let gen = inner.gen;
         for e in std::fs::read_dir(&dir).map_err(|e| Error::io(&dir, e))?.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            if (n.starts_with("wal-") && n.ends_with(".log") && n != wal_name(gen)) || (n.starts_with("bodies-") && (n.ends_with(".seg") || n.ends_with(".tmp")) && n != seg_name(gen)) {
+            if (n.starts_with("wal-") && n.ends_with(".log") && n != wal_name(gen)) || (n.starts_with("bodies-") && (n.ends_with(".seg") || n.ends_with(".tmp")) && n != seg_name(gen))
+                || (n.starts_with("exact-") && (n.ends_with(".seg") || n.ends_with(".tmp")) && n != exact::name(gen))
+            {
                 let _ = std::fs::remove_file(e.path());
             }
             if let Some(c) = n.strip_prefix("chain-").and_then(|x| x.strip_suffix(".log")) {
@@ -2155,6 +2200,21 @@ impl Store {
         v
     }
 
+    /// The records whose words are closest to `text`, best first, with how much they share (0..=1; 1: the same words),
+    /// from `min` on (ADR 0022): "is this known already?" before a write. Rare words weigh more. It reads nothing but the
+    /// text index and decides nothing: two records about the same thing can be two facts.
+    pub fn alike(&self, coll: &str, text: &str, filters: &[Filter], k: usize, min: f32) -> Vec<(u64, f32)> {
+        let g = self.lock();
+        let Some(c) = g.coll(coll) else { return vec![] };
+        let cf = Compiled::new(filters);
+        let now = now_ms();
+        let ttl = !c.ttl.is_empty();
+        let mut v = c.fts.alike(&g.analyzer, text, &|id| (!ttl || c.alive(id, now)) && (cf.empty() || c.docs.get(&id).is_some_and(|d| cf.matches(d))));
+        v.retain(|x| x.1 >= min);
+        top_n(&mut v, k);
+        v
+    }
+
     pub fn search(&self, coll: &str, q: &Query) -> Result<Vec<Hit>, Error> {
         let g = self.lock();
         let Some(c) = g.coll(coll) else { return Ok(vec![]) };
@@ -2190,7 +2250,8 @@ impl Store {
         } else {
             q.k
         };
-        let mut bm: Vec<(u64, f32)> = match text {
+        let analyzer = &g.analyzer;
+        let words = || match text {
             None => vec![],
             Some(t) => {
                 let mask = cand.as_ref().map(|(ids, _)| {
@@ -2203,127 +2264,152 @@ impl Store {
                     mask
                 });
                 let kf: &dyn Fn(u64) -> bool = if cand.is_some() { &keep_c } else { keep };
-                let mut v = c.fts.scores_in(&g.analyzer, t, mask.as_deref(), kf);
+                let mut v = c.fts.scores_in(analyzer, t, mask.as_deref(), kf);
                 top_n(&mut v, depth);
                 v
             }
         };
-        let mut vs: Vec<(u64, f32)> = match &qv {
-            Some(v) if c.vec.len() > 0 => {
-                let u = c.vec.prepare(v).map_err(Error::Invalid)?;
-                let min = q.min_cos.unwrap_or(f32::NEG_INFINITY);
-                // the full scan (of the candidates, when a filter gave them): exact up to the 8-bit rows
-                let scan = || {
-                    let mut top = TopK::new(depth);
-                    let mut score = |r: usize, check: bool| {
-                        let id = c.vec.id_at(r);
-                        if id != vector::FREE && (!check || keep(id)) {
-                            let cos = c.vec.cos_at(&u, r);
-                            if cos >= min {
-                                top.push(id, cos);
+        // the vector side finds a few more than asked by the 8-bit rows, and the best of them are scored again exactly
+        // (in a hybrid search too only these: the ranks further down add next to nothing to the fused score)
+        let fine = q.k.saturating_add(q.k.clamp(10, 50));
+        let more = depth.max(fine);
+        let meaning = || -> Result<Vec<(u64, f32)>, Error> {
+            Ok(match &qv {
+                Some(v) if c.vec.len() > 0 => {
+                    let u = c.vec.prepare(v).map_err(Error::Invalid)?;
+                    let floor = q.min_cos.unwrap_or(f32::NEG_INFINITY);
+                    let min = floor - vector::ROUGH;
+                    // the full scan (of the candidates, when a filter gave them): exact up to the 8-bit rows
+                    let scan = || {
+                        let mut top = TopK::new(more);
+                        let mut score = |r: usize, check: bool| {
+                            let id = c.vec.id_at(r);
+                            if id != vector::FREE && (!check || keep(id)) {
+                                let cos = c.vec.cos_at(&u, r);
+                                if cos >= min {
+                                    top.push(id, cos);
+                                }
                             }
+                        };
+                        match &cand {
+                            Some((ids, _)) => {
+                                // the rows of the candidates in memory order: a selective filter reads few rows, a wide one
+                                // reads them like the full scan, marked in a bitmap instead of sorted
+                                if ids.len() * 8 < c.vec.len() {
+                                    let mut rows: Vec<usize> = ids.iter().filter_map(|id| c.vec.slot_of(*id)).collect();
+                                    rows.sort_unstable();
+                                    rows.into_iter().for_each(|r| score(r, !exact));
+                                } else {
+                                    let mut bits = vec![0u64; c.vec.rows().div_ceil(64)];
+                                    for r in ids.iter().filter_map(|id| c.vec.slot_of(*id)) {
+                                        bits[r >> 6] |= 1u64 << (r & 63);
+                                    }
+                                    for (w, mut b) in bits.into_iter().enumerate() {
+                                        while b != 0 {
+                                            let r = (w << 6) | b.trailing_zeros() as usize;
+                                            b &= b - 1;
+                                            score(r, !exact);
+                                        }
+                                    }
+                                }
+                            }
+                            None => (0..c.vec.rows()).for_each(|r| score(r, true)),
                         }
+                        top.into_sorted()
                     };
-                    match &cand {
-                        Some((ids, _)) => {
-                            // the rows of the candidates in memory order: a selective filter reads few rows, a wide one
-                            // reads them like the full scan, marked in a bitmap instead of sorted
-                            if ids.len() * 8 < c.vec.len() {
-                                let mut rows: Vec<usize> = ids.iter().filter_map(|id| c.vec.slot_of(*id)).collect();
-                                rows.sort_unstable();
-                                rows.into_iter().for_each(|r| score(r, !exact));
-                            } else {
+                    // the graph (ADR 0020): past the vector-graph line, unless the caller wants the exact answer, the
+                    // complete list is asked (complete fusion), or a filter leaves few enough candidates to scan them
+                    let walk = || {
+                        let found = match &cand {
+                            None => c.vec.graph_top(&u, more, q.ef, &|r| keep(c.vec.id_at(r))),
+                            Some((ids, _)) => {
                                 let mut bits = vec![0u64; c.vec.rows().div_ceil(64)];
                                 for r in ids.iter().filter_map(|id| c.vec.slot_of(*id)) {
                                     bits[r >> 6] |= 1u64 << (r & 63);
                                 }
-                                for (w, mut b) in bits.into_iter().enumerate() {
-                                    while b != 0 {
-                                        let r = (w << 6) | b.trailing_zeros() as usize;
-                                        b &= b - 1;
-                                        score(r, !exact);
-                                    }
+                                c.vec.graph_top(&u, more, q.ef, &|r| bits[r >> 6] & (1u64 << (r & 63)) != 0 && keep_c(c.vec.id_at(r)))
+                            }
+                        };
+                        let mut v: Vec<(u64, f32)> = found.unwrap_or_default().into_iter().map(|(r, cos)| (c.vec.id_at(r), cos)).filter(|x| x.1 >= min).collect();
+                        top_n(&mut v, more);
+                        v
+                    };
+                    // the binary pre-filter (ADR 0020): the best rows by code, rescored with the 8-bit rows
+                    let pre = || {
+                        let bits;
+                        let only = match &cand {
+                            None => None,
+                            Some((ids, _)) => {
+                                let mut b = vec![0u64; c.vec.rows().div_ceil(64)];
+                                for r in ids.iter().filter_map(|id| c.vec.slot_of(*id)) {
+                                    b[r >> 6] |= 1u64 << (r & 63);
                                 }
+                                bits = b;
+                                Some(&bits[..])
+                            }
+                        };
+                        let check = cand.is_none() || !exact;
+                        let rows = c.vec.prefilter_rows(&u, depth, only, &|r| !check || keep(c.vec.id_at(r)))?;
+                        let mut top = TopK::new(more);
+                        for r in rows {
+                            let cos = c.vec.cos_at(&u, r);
+                            if cos >= min {
+                                top.push(c.vec.id_at(r), cos);
                             }
                         }
-                        None => (0..c.vec.rows()).for_each(|r| score(r, true)),
-                    }
-                    top.into_sorted()
-                };
-                // the graph (ADR 0020): past the vector-graph line, unless the caller wants the exact answer, the
-                // complete list is asked (complete fusion), or a filter leaves few enough candidates to scan them
-                let walk = || {
-                    let found = match &cand {
-                        None => c.vec.graph_top(&u, depth, q.ef, &|r| keep(c.vec.id_at(r))),
-                        Some((ids, _)) => {
-                            let mut bits = vec![0u64; c.vec.rows().div_ceil(64)];
-                            for r in ids.iter().filter_map(|id| c.vec.slot_of(*id)) {
-                                bits[r >> 6] |= 1u64 << (r & 63);
-                            }
-                            c.vec.graph_top(&u, depth, q.ef, &|r| bits[r >> 6] & (1u64 << (r & 63)) != 0 && keep_c(c.vec.id_at(r)))
-                        }
+                        Some(top.into_sorted())
                     };
-                    let mut v: Vec<(u64, f32)> = found.unwrap_or_default().into_iter().map(|(r, cos)| (c.vec.id_at(r), cos)).filter(|x| x.1 >= min).collect();
-                    top_n(&mut v, depth);
-                    v
-                };
-                // the binary pre-filter (ADR 0020): the best rows by code, rescored with the 8-bit rows
-                let pre = || {
-                    let bits;
-                    let only = match &cand {
-                        None => None,
-                        Some((ids, _)) => {
-                            let mut b = vec![0u64; c.vec.rows().div_ceil(64)];
-                            for r in ids.iter().filter_map(|id| c.vec.slot_of(*id)) {
-                                b[r >> 6] |= 1u64 << (r & 63);
-                            }
-                            bits = b;
-                            Some(&bits[..])
-                        }
+                    let wide = !q.exact && depth != usize::MAX && cand.as_ref().is_none_or(|(ids, _)| ids.len() > c.vec.options().exact_max);
+                    let eligible = c.vec.graph().is_some() && !q.exact && depth != usize::MAX && cand.as_ref().is_none_or(|(ids, _)| ids.len() > c.vec.options().exact_max);
+                    // the graph answers while its recall, measured on a sample of these searches, holds (or when the
+                    // caller set `ef`); a sampled search is answered by the scan
+                    let (graph, sample) = match (eligible, q.ef) {
+                        (false, _) => (false, false),
+                        (true, Some(_)) => (true, false),
+                        (true, None) => c.vec.graph_turn(),
                     };
-                    let check = cand.is_none() || !exact;
-                    let rows = c.vec.prefilter_rows(&u, depth, only, &|r| !check || keep(c.vec.id_at(r)))?;
-                    let mut top = TopK::new(depth);
-                    for r in rows {
-                        let cos = c.vec.cos_at(&u, r);
-                        if cos >= min {
-                            top.push(c.vec.id_at(r), cos);
-                        }
-                    }
-                    Some(top.into_sorted())
-                };
-                let wide = !q.exact && depth != usize::MAX && cand.as_ref().is_none_or(|(ids, _)| ids.len() > c.vec.options().exact_max);
-                let eligible = c.vec.graph().is_some() && !q.exact && depth != usize::MAX && cand.as_ref().is_none_or(|(ids, _)| ids.len() > c.vec.options().exact_max);
-                // the graph answers while its recall, measured on a sample of these searches, holds (or when the
-                // caller set `ef`); a sampled search is answered by the scan
-                let (graph, sample) = match (eligible, q.ef) {
-                    (false, _) => (false, false),
-                    (true, Some(_)) => (true, false),
-                    (true, None) => c.vec.graph_turn(),
-                };
-                let ids_of = |v: &[(u64, f32)]| v.iter().map(|h| h.0).collect::<Vec<_>>();
-                if sample {
-                    let (g, x) = (walk(), scan());
-                    c.vec.record(&ids_of(&g), &ids_of(&x));
-                    x
-                } else if graph {
-                    walk()
-                } else if wide && c.vec.prefilter().is_some() {
-                    if c.vec.prefilter_sample() {
-                        let x = scan();
-                        if let Some(p) = pre() {
-                            c.vec.prefilter_record(&ids_of(&p), &ids_of(&x));
-                        }
+                    let ids_of = |v: &[(u64, f32)]| v.iter().map(|h| h.0).collect::<Vec<_>>();
+                    let mut best = if sample {
+                        let (g, x) = (walk(), scan());
+                        c.vec.record(&ids_of(&g), &ids_of(&x));
                         x
+                    } else if graph {
+                        walk()
+                    } else if wide && c.vec.prefilter().is_some() {
+                        if c.vec.prefilter_sample() {
+                            let x = scan();
+                            if let Some(p) = pre() {
+                                c.vec.prefilter_record(&ids_of(&p), &ids_of(&x));
+                            }
+                            x
+                        } else {
+                            pre().unwrap_or_else(scan)
+                        }
                     } else {
-                        pre().unwrap_or_else(scan)
-                    }
-                } else {
-                    scan()
+                        scan()
+                    };
+                    // a short complete list (a filter's few candidates) is scored exactly as a whole
+                    let fine = if best.len() < more && best.len() <= 128 { best.len() } else { fine };
+                    c.vec.refine(&u, &mut best, fine);
+                    best.truncate(depth);
+                    best.retain(|x| x.1 >= floor);
+                    best
                 }
-            }
-            _ => vec![],
+                _ => vec![],
+            })
         };
+        // two halves of a hybrid search are independent reads: on a large collection they run at the same time (on a
+        // small one a thread costs more than it saves)
+        let (mut bm, vs) = if both && c.vec.len() >= PARALLEL_MIN.load(Ordering::Relaxed) && cores() > 1 {
+            std::thread::scope(|s| {
+                let w = s.spawn(words);
+                let v = meaning();
+                (w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)), v)
+            })
+        } else {
+            (words(), meaning())
+        };
+        let mut vs = vs?;
         let mut hits: Vec<Hit> = if both {
             // reciprocal rank fusion (k = 60): no score scales to reconcile
             let mut m: HashMap<u64, Hit> = HashMap::new();
@@ -2671,6 +2757,7 @@ impl Store {
             set_keys: g.sets.values().map(|s| s.m.len() as u64).sum(),
             vector_graphs: g.colls.values().filter(|c| c.vec.graph().is_some()).count(),
             graph_nodes: g.colls.values().filter_map(|c| c.vec.graph()).map(|x| x.nodes - x.deleted).sum(),
+            vector_exact_bytes: g.colls.values().map(|c| c.vec.exact_bytes()).sum(),
             vector_bytes: g.colls.values().map(|c| c.vec.bytes() as u64).sum(),
             graphs_used: g.colls.values().filter(|c| c.vec.graph().is_some() && { let (n, r) = c.vec.watch.state(); n >= 16 && r >= c.vec.options().min_recall }).count(),
             graph_recall: g.colls.values().filter(|c| c.vec.graph().is_some() && c.vec.watch.state().0 > 0).map(|c| c.vec.watch.state().1).fold(1.0, f32::min),

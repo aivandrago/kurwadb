@@ -165,6 +165,12 @@ pub struct SealedIn {
     pub ciphertext: Buffer,
 }
 
+/// The terms of a Russian and English text (each word stemmed by its script), for `terms` in `put` and `search`.
+#[napi]
+pub fn terms_ru_en(text: String) -> Vec<String> {
+    k::text::terms_ru_en(&text)
+}
+
 /// The envelope text of bytes the caller encrypted: the body of a record in a sealed collection.
 #[napi]
 pub fn seal(e: SealedIn) -> Result<String> {
@@ -811,6 +817,8 @@ pub struct StatsOut {
     pub graph_nodes: u32,
     /// Bytes of all vectors and their graphs.
     pub vector_bytes: i64,
+    /// Bytes of the finer half of the vectors, in a mapped file (on disk, not in memory).
+    pub vector_exact_bytes: i64,
     /// Collections whose graph answers now, and the lowest measured graph recall@10 (1 before any measurement).
     pub graphs_used: u32,
     pub graph_recall: f64,
@@ -1177,6 +1185,16 @@ impl Store {
         Ok(pack_out(self.s.pack(&q).map_err(err)?))
     }
 
+    /// The records whose words are closest to a text (ADR 0022).
+    #[napi]
+    pub fn alike(&self, coll: String, text: String, filters: Option<Vec<FilterIn>>, k: u32, min: f64) -> Vec<HitOut> {
+        self.s
+            .alike(&coll, &text, &filters_in(filters), k as usize, min as f32)
+            .into_iter()
+            .map(|(id, score)| HitOut { id: id as i64, score: score as f64, bm25: None, cos: None })
+            .collect()
+    }
+
     #[napi]
     pub fn search(&self, coll: String, q: QueryIn) -> Result<Vec<HitOut>> {
         let filters = q
@@ -1210,7 +1228,7 @@ impl Store {
 
     // ------------------------------------------------------------------ embeddings
 
-    /// Load a static embedding model from a directory (vocab.txt + model.safetensors). Returns its dimension.
+    /// Load a static embedding model from a directory (vocab.txt or tokenizer.json, + model.safetensors). Returns its dimension.
     #[napi]
     pub fn load_embedder(&self, dir: String) -> Result<u32> {
         self.s.load_embedder(dir).map(|d| d as u32).map_err(err)
@@ -1465,6 +1483,7 @@ impl Store {
             vector_graphs: s.vector_graphs as u32,
             graph_nodes: s.graph_nodes as u32,
             vector_bytes: s.vector_bytes as i64,
+            vector_exact_bytes: s.vector_exact_bytes as i64,
             graphs_used: s.graphs_used as u32,
             graph_recall: s.graph_recall as f64,
             graphs_parked: s.graphs_parked as u32,

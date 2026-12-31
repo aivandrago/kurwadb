@@ -48,6 +48,10 @@ pub fn run(cli: &Cli) -> Result<u8, String> {
         Cmd::Get { collection, key, raw, full, history } => get(&cx, &o, collection, key, *raw, *full, *history),
         Cmd::Search { collection, text, k, mode, model, field } => search(&cx, &o, collection, text, *k, mode, model.as_deref(), field),
         Cmd::Verify => verify(&cx, &o),
+        #[cfg(feature = "ui")]
+        Cmd::Connector => return Err("connector comes first: kurwa connector check FILE".into()),
+        #[cfg(feature = "ui")]
+        Cmd::Ui => return Err("ui comes first: kurwa ui --dir DIR".into()),
         #[cfg(feature = "tui")]
         Cmd::Tui => crate::tui::run(&o, &cx.m).map(|_| 0),
     }

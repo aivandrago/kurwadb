@@ -9,7 +9,7 @@ publish = false
 [features]
 default = ["embed"]
 # A static (model2vec) embedding model loaded from disk, so the host needs no embedding service.
-embed = ["dep:serde_json", "dep:unicode-normalization"]
+embed = ["dep:serde", "dep:serde_json", "dep:unicode-normalization", "dep:unicode-segmentation"]
 
 [dependencies]
 sha2 = "0.10"
@@ -17,8 +17,10 @@ crc32fast = "1"
 libc = "0.2"
 rust-stemmers = "1"
 memmap2 = "0.9"
+serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
+unicode-segmentation = { version = "1", optional = true }
 
 [dev-dependencies]
 proptest = "1"

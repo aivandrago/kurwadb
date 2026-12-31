@@ -102,9 +102,26 @@ pub enum Cmd {
     /// A keyboard-only terminal view: collections, keys, the value.
     #[cfg(feature = "tui")]
     Tui,
+    /// Your AI's memory on this machine: a page to read and check it, and an MCP server for the AI.
+    /// `kurwa ui --help` lists its options.
+    #[cfg(feature = "ui")]
+    Ui,
+    /// Checks a connector: a signed file of knowledge that somebody publishes (`check <file>`).
+    #[cfg(feature = "ui")]
+    Connector,
 }
 
 fn main() -> ExitCode {
+    // everything after `kurwa ui` is its own, also --dir, which is a global option of the other commands
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "ui") {
+        #[cfg(feature = "ui")]
+        return ExitCode::from(kurwa_ui::run(args.into_iter().skip(1)));
+    }
+    #[cfg(feature = "ui")]
+    if args.first().is_some_and(|a| a == "connector") {
+        return ExitCode::from(kurwa_ui::connector::run(&args[1..]));
+    }
     let cli = Cli::parse();
     match view::run(&cli) {
         Ok(code) => ExitCode::from(code),

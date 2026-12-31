@@ -1,7 +1,8 @@
 # kurwa: a read-only command line for a kurwa-core store
 
 `kurwa` looks into the directory of an embedded store (ADR 0004): what is in it, how big it is, one key's value,
-a search the way devops-operator searches, and a check of every checksum and hash chain. It never writes.
+a search the way devops-operator searches, and a check of every checksum and hash chain. It never writes. The one
+exception is `kurwa ui`, the memory of an AI with its page and MCP server ([ui/](../ui/README.md)), a store of its own.
 
 ```
 kurwa open <dir>                         # opened read-only: a one-screen summary
@@ -12,6 +13,7 @@ kurwa -d <dir> get <collection> <key> [--json|--raw] [--full] [--history]
 kurwa -d <dir> search <collection> "<text>" [--k N] [--mode auto|hybrid|text|vector] [--model DIR]
 kurwa -d <dir> verify [--json]           # exit code 1 when a problem is found, 2 when the store cannot be read
 kurwa -d <dir> tui                       # keyboard-only view: collections | keys (with a filter) | value
+kurwa ui [--folder DIR]                  # your AI's memory on this machine: a page and an MCP server
 ```
 
 Global flags: `--dir/-d` (or `KURWA_DIR`), `--snapshot` (read a private copy, see below), `--json`,
@@ -89,5 +91,5 @@ Tables for people; `--json` for scripts (every command). Colours only on a termi
 ```
 cargo build --release -p kurwa-cli                                 # target/release/kurwa
 cargo build --release -p kurwa-cli --target x86_64-unknown-linux-musl   # a static Linux binary
-cargo build --release -p kurwa-cli --no-default-features           # without the terminal view
+cargo build --release -p kurwa-cli --no-default-features           # without the terminal view and `kurwa ui`
 ```
