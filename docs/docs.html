@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run KurwaDB: Docker and Kubernetes</title>
+<meta name="description" content="How to run KurwaDB inside your agent or as a server, in Docker, Docker Compose and Kubernetes. Every example on this page was run before it was published.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#0a3440">
+<meta property="og:title" content="Run KurwaDB: Docker and Kubernetes">
+<meta property="og:description" content="How to run KurwaDB inside your agent or as a server, in Docker, Docker Compose and Kubernetes. Every example on this page was run before it was published.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://kurwadb.dev/docs.html">
+<meta property="og:image" content="https://kurwadb.dev/img/cover.png">
+<link rel="canonical" href="https://kurwadb.dev/docs.html">
+<meta name="google-site-verification" content="0ua9guO6z_gygyVQBFMmRd4_kTe2_kyh-3cNCYTPu3E">
+<link rel="stylesheet" href="assets/pages.css?v=5d883272">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="w"><a class="brand" href="index.html"><svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="50" fill="#ffb347"/><circle cx="20" cy="30" r="11" fill="#7a4420"/><circle cx="80" cy="30" r="11" fill="#643213"/><circle cx="20" cy="31" r="5" fill="#e0a878"/><circle cx="80" cy="31" r="5" fill="#e0a878"/><ellipse cx="50" cy="51" rx="37" ry="32" fill="#a45a26"/><ellipse cx="50" cy="64" rx="24" ry="17" fill="#f3cb93"/><path d="M42 68h16v15q0 3-3 3H45q-3 0-3-3z" fill="#fffaf0"/><path d="M50 68v18" stroke="#cbb79b" stroke-width="1.6"/><ellipse cx="50" cy="55" rx="8" ry="5.6" fill="#21140b"/><circle cx="34" cy="44" r="5.4" fill="#21140b"/><circle cx="66" cy="44" r="5.4" fill="#21140b"/><circle cx="35.6" cy="42" r="2" fill="#fff"/><circle cx="67.6" cy="42" r="2" fill="#fff"/></svg>KurwaDB</a><nav aria-label="Site"><a href="index.html#speed" class="opt">Speed</a><a href="article.html">Article</a><a href="docs.html" aria-current=page>Docs</a><a href="https://github.com/aivandrago/kurwadb" class="opt">GitHub</a><a href="index.html#start" class="go">Get started</a></nav></div></header>
+<main id="main">
+
+<div class="ahead"><div class="w"><div><h1>Run it in Docker and Kubernetes</h1><p>Copy, paste, run. We ran every Docker and Kubernetes example here on 2&nbsp;January 2027.</p></div></div></div>
+<article class="art">
+<div class="toc" style="margin-top:36px"><p>On this page</p><ol><li><a href="#choose">Which way to run it</a></li><li><a href="#docker">An agent in Docker</a></li><li><a href="#kubernetes">An agent in Kubernetes</a></li><li><a href="#server">The server in Docker</a></li><li><a href="#three">Three servers with Docker Compose</a></li><li><a href="#cluster">Three servers in Kubernetes</a></li><li><a href="#ui">Kurwa UI</a></li><li><a href="#backup">Backups</a></li></ol></div>
+<h2 id="choose">Which way to run it</h2>
+<p><b>Inside your agent.</b> KurwaDB is a library, so there is nothing else to start. Your container gets one volume for the memory. Begin here.</p>
+<p><b>As a server.</b> Take it when several programs must write to the same memory, or when the memory has to survive the loss of a machine.</p>
+<h2 id="docker">An agent in Docker</h2>
+<p>The agent opens the folder <code>/memory</code>, counts its starts and writes each one into the journal. Save this as <code>agent.js</code>:</p>
+<pre>const { Store } = require('@kurwa/core');
+const store = Store.open('/memory');
+
+const { values: [run] } = store.counterAdd([{ name: 'runs', delta: 1 }]);
+store.chainAppend('journal',
+  { at: Date.now(), actor: 'agent', kind: 'start', data: `run ${run}` });
+const { ok } = store.chainVerify('journal');
+console.log(`run ${run}, journal ${ok ? 'intact' : 'broken'}`);
+
+process.on('SIGTERM', () =&gt; { store.close(); process.exit(0); });
+setInterval(() =&gt; {}, 1000);   <i>// your agent works here</i></pre>
+<p>And this as <code>Dockerfile</code>. It picks the package for the machine, x64 or arm64:</p>
+<pre>FROM node:22-slim
+WORKDIR /app
+ARG REL=https://github.com/aivandrago/kurwadb/releases/download/node-v0.3.0
+RUN npm install "$REL/kurwa-node-0.3.0-linux-$(node -p process.arch).tar.gz"
+COPY agent.js .
+RUN mkdir /memory &amp;&amp; chown node /memory
+USER node
+VOLUME /memory
+CMD ["node", "agent.js"]</pre>
+<p>Build it, run it, kill it and run it again:</p>
+<pre>docker build -t my-agent:1 .
+docker run -d --name agent -v memory:/memory my-agent:1
+docker logs agent          <i># run 1, journal intact</i>
+
+docker kill agent &amp;&amp; docker rm agent
+docker run -d --name agent -v memory:/memory my-agent:1
+docker logs agent          <i># run 2, journal intact</i></pre>
+<p>A second container on the same volume is refused with <code>KURWA_LOCKED</code>: one process writes to a folder.</p>
+<h2 id="kubernetes">An agent in Kubernetes</h2>
+<p>The same image, one pod and one disk. Save this as <code>agent.yaml</code>, with your own image name:</p>
+<pre>apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: agent-memory }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: agent }
+spec:
+  replicas: 1                      <i># one process writes to a folder</i>
+  strategy: { type: Recreate }     <i># the old pod stops before the new one starts</i>
+  selector: { matchLabels: { app: agent } }
+  template:
+    metadata: { labels: { app: agent } }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000 }
+      containers:
+        - name: agent
+          image: my-agent:1
+          volumeMounts: [{ name: memory, mountPath: /memory }]
+      volumes:
+        - name: memory
+          persistentVolumeClaim: { claimName: agent-memory }</pre>
+<pre>kubectl apply -f agent.yaml
+kubectl logs deploy/agent</pre>
+<p>Keep <code>replicas: 1</code>. If you need more writers, use the server below.</p>
+<h2 id="server">The server in Docker</h2>
+<pre>docker run -d --name kurwa -p 127.0.0.1:7700:7700 -v kurwa-data:/data \
+  registry.hypersurgery.dev/public/kurwa-server:0.1.0
+docker exec kurwa kurwa-server status</pre>
+<p>The calls are the same as in the library, as promises:</p>
+<pre>const { open } = require('@kurwa/core');
+
+const store = await open({ cluster: ['127.0.0.1:7700'] });
+await store.counterAdd([{ name: 'spend:day', delta: 400, limit: 5000 }]);
+<i>// { ok: true, values: [ 400 ] }</i></pre>
+<p>This server has no password, so keep its port on your own machine. The two setups below add certificates and a token.</p>
+<div class="toc" style="margin-top:32px"><p>Two things to know about this version</p><p style="font:inherit;font-size:17px;margin:0 0 10px">The server image is 0.1.0. It does not have <code>alike</code> yet, the lookup of facts that say the same; the library does.</p><p style="font:inherit;font-size:17px;margin:0">An open connection does not keep Node.js running. An agent with its own loop will not notice. A short script can end before the answer comes, so give it something to wait for, such as a <code>setInterval</code> that you clear at the end.</p></div>
+<h2 id="three">Three servers with Docker Compose</h2>
+<p>Three copies of the data, certificates on both sides and a token for each client. It needs Docker Engine 26 and Compose 2.26 or newer.</p>
+<pre>git clone https://github.com/aivandrago/kurwadb &amp;&amp; cd kurwadb/deploy
+mkdir -m 700 secrets
+(umask 022; printf 'app %s\n' "$(openssl rand -hex 24)" &gt; secrets/tokens)
+docker compose up -d
+docker compose exec kurwa-0 kurwa-server status
+
+<i># the certificate for your agent: ca.crt, tls.crt, tls.key</i>
+docker compose cp certs:/data/kurwa-client-app ./client-tls</pre>
+<p>An agent in the same Compose network connects like this. Give it the folder <code>client-tls</code> and the token from <code>secrets/tokens</code>:</p>
+<pre>const store = await open({
+  cluster: ['kurwa-0:7700', 'kurwa-1:7700', 'kurwa-2:7700'],
+  tls: { dir: '/tls' },
+  token: process.env.TOKEN,
+});</pre>
+<p>We killed the first server, and the next write went through. All three run on one machine here, so this protects you from a crash of the server and not from the loss of the machine.</p>
+<h2 id="cluster">Three servers in Kubernetes</h2>
+<p>The Helm chart is in the repository. It makes the certificates, three pods with a disk each, and a rule that keeps the internal ports closed.</p>
+<pre>git clone https://github.com/aivandrago/kurwadb &amp;&amp; cd kurwadb
+
+TOKEN=$(openssl rand -hex 24)
+kubectl create secret generic kurwa-tokens --from-literal=tokens="app $TOKEN"
+kubectl create secret generic app-token --from-literal=token=$TOKEN
+
+helm install kurwa deploy/kurwa-cluster \
+  --set tls.enabled=true --set 'tls.clients={app}' \
+  --set clientTokens.secret=kurwa-tokens
+
+kubectl rollout status statefulset/kurwa
+kubectl exec kurwa-0 -- kurwa-server status</pre>
+<p>The agent mounts the certificate that the chart made for it. This goes into the pod of your agent:</p>
+<pre>      containers:
+        - name: agent
+          image: my-agent:1
+          env:
+            - name: TOKEN
+              valueFrom: { secretKeyRef: { name: app-token, key: token } }
+          volumeMounts: [{ name: tls, mountPath: /kurwa-tls, readOnly: true }]
+      volumes:
+        - name: tls
+          secret: { secretName: kurwa-client-app }</pre>
+<pre>const store = await open({
+  cluster: ['kurwa:7700'],
+  tls: { dir: '/kurwa-tls' },
+  token: process.env.TOKEN,
+});</pre>
+<p>The defaults are small: 256 MB of memory for each pod. Sizes, upgrades, encrypted backups to S3 and the way back from them are in the <a href="https://github.com/aivandrago/kurwadb/tree/main/deploy/kurwa-cluster">notes of the chart</a>.</p>
+<h2 id="ui">Kurwa UI</h2>
+<p>It needs no container. It is one file, and it answers only to your own machine, so a published Docker port would not reach it.</p>
+<pre>curl -L https://github.com/aivandrago/kurwadb/releases/download/kurwa-v0.1.0/kurwa-darwin-arm64.tar.gz | tar -xz
+./kurwa-darwin-arm64/kurwa ui --folder ~/notes</pre>
+<p>Kurwa UI has its own version number. The newest is 0.1.0, and it has the same engine inside as the library 0.3.0. For Linux take <code>kurwa-linux-x64</code> or <code>kurwa-linux-arm64</code>.</p>
+<h2 id="backup">Backups</h2>
+<p>One call copies the memory while the agent is working. It checks the copy, the journal too, before it returns:</p>
+<pre>docker exec agent node -e "console.log(
+  require('@kurwa/core').Store.backup('/memory', '/tmp/copy'))"
+docker cp agent:/tmp/copy ./memory-backup</pre>
+<p>The copy is an ordinary folder. Open it in place of the old one and you are back. Do not copy the files of a running store by hand.</p>
+</article>
+</main>
+<footer><div class="w"><p><a href="https://github.com/aivandrago/kurwadb">Source on GitHub</a></p><p><a href="https://github.com/aivandrago/kurwadb/blob/main/docs/BENCHMARKS-compare.md">Benchmark report</a></p><p><a href="https://github.com/aivandrago/kurwadb/tree/main/docs/adr">Design records</a></p><p>Apache 2.0. Bóbr, kurwa.</p></div></footer>
+</body>
+</html>
